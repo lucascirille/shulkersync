@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub const TLAUNCHER_PROFILES_FILE: &str = "TlauncherProfiles.json";
 pub const TLAUNCHER_ADDITIONAL_FILE: &str = "TLauncherAdditional.json";
 pub const TLAUNCHER_PROPERTIES_FILE: &str = "tlauncher-2.0.properties";
 pub const STANDARD_PROFILES_FILE: &str = "launcher_profiles.json";
+pub const DEFAULT_STANDARD_JAVA_ARGS: &str = "-Xmx4G -XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M";
 
 #[derive(Debug, Error)]
 pub enum LauncherError {
@@ -792,9 +794,38 @@ fn upsert_prism_component(
     Ok(())
 }
 
+/// Formats a UTC `SystemTime` as `YYYY-MM-DDTHH:MM:SS.mmmZ` (ISO-8601 format expected by the Official Launcher).
+fn format_iso8601_utc(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = duration.as_secs();
+    let millis = duration.subsec_millis();
+
+    let secs_of_day = total_secs % 86_400;
+    let days = (total_secs / 86_400) as i64;
+
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 /// Safely inserts or updates profile `<server_slug>` in `launcher_profiles.json` using `serde_json::Value`,
-/// setting `"lastVersionId"` (`neoforge-<ver>` or Minecraft version) and `"gameDir"`, while preserving
-/// all unrelated profiles and keys, with `.bak` backup and atomic write.
+/// setting `"lastVersionId"` (`neoforge-<ver>` or Minecraft version), `"gameDir"`, `"lastUsed"`, and
+/// sensible defaults (`"created"`, `"icon"`, `"javaArgs"` with `-Xmx4G`) when creating a new profile,
+/// while preserving all unrelated profiles and user-customized keys, with `.bak` backup and atomic write.
 pub fn update_standard_launcher_profile(
     mc_dir: &Path,
     server_slug: &str,
@@ -840,12 +871,24 @@ pub fn update_standard_launcher_profile(
                 reason: "target profile entry must be a JSON object",
             })?;
 
+    let now_iso = format_iso8601_utc(SystemTime::now());
+
     profile_obj
         .entry("name".to_string())
         .or_insert_with(|| Value::String(server_name.to_string()));
     profile_obj
         .entry("type".to_string())
         .or_insert_with(|| Value::String("custom".to_string()));
+    profile_obj
+        .entry("icon".to_string())
+        .or_insert_with(|| Value::String("Furnace".to_string()));
+    profile_obj
+        .entry("javaArgs".to_string())
+        .or_insert_with(|| Value::String(DEFAULT_STANDARD_JAVA_ARGS.to_string()));
+    profile_obj
+        .entry("created".to_string())
+        .or_insert_with(|| Value::String(now_iso.clone()));
+    profile_obj.insert("lastUsed".to_string(), Value::String(now_iso));
     profile_obj.insert(
         "lastVersionId".to_string(),
         Value::String(last_version_id.to_string()),
@@ -1132,12 +1175,45 @@ mod tests {
             updated["profiles"]["vanilla-latest"]["lastVersionId"],
             "latest-release"
         );
-        // Existing custom fields preserved; lastVersionId and gameDir updated
+        // Existing custom fields preserved; lastVersionId, gameDir, and lastUsed updated
         let srv = &updated["profiles"]["end-realms"];
         assert_eq!(srv["name"], "Mi Perfil Personalizado");
         assert_eq!(srv["javaArgs"], "-Xmx6G");
         assert_eq!(srv["lastVersionId"], "neoforge-21.1.268");
         assert_eq!(srv["gameDir"], target.game_dir.to_string_lossy().as_ref());
+        assert!(srv["created"].as_str().is_some_and(|s| s.ends_with('Z')));
+        assert!(srv["lastUsed"].as_str().is_some_and(|s| s.ends_with('Z')));
+
+        // Fresh profile gets sensible defaults (-Xmx4G, icon, created, lastUsed)
+        let fresh_dir = tempdir()?;
+        fs::write(
+            fresh_dir.path().join(STANDARD_PROFILES_FILE),
+            serde_json::to_vec(&json!({ "profiles": {} }))?,
+        )?;
+        let fresh_target = resolve_launcher_target(fresh_dir.path(), None, &manifest);
+        prepare_launcher_target(&fresh_target, &manifest)?;
+        let fresh_json: Value = serde_json::from_str(&fs::read_to_string(
+            fresh_dir.path().join(STANDARD_PROFILES_FILE),
+        )?)?;
+        let fresh_srv = &fresh_json["profiles"]["end-realms"];
+        assert_eq!(fresh_srv["name"], "End Realms SMP");
+        assert_eq!(fresh_srv["type"], "custom");
+        assert_eq!(fresh_srv["icon"], "Furnace");
+        assert_eq!(fresh_srv["javaArgs"], DEFAULT_STANDARD_JAVA_ARGS);
+        assert_eq!(fresh_srv["lastVersionId"], "neoforge-21.1.268");
+        assert_eq!(
+            fresh_srv["gameDir"],
+            fresh_target.game_dir.to_string_lossy().as_ref()
+        );
+        assert!(fresh_srv["created"].as_str().is_some_and(|s| s.len() == 24 && s.ends_with('Z')));
+        assert_eq!(fresh_srv["created"], fresh_srv["lastUsed"]);
+
+        // Verify ISO-8601 UTC formatting helper on known timestamps
+        assert_eq!(format_iso8601_utc(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_iso8601_utc(UNIX_EPOCH + std::time::Duration::from_millis(1_735_689_599_123)),
+            "2024-12-31T23:59:59.123Z"
+        );
 
         Ok(())
     }

@@ -374,20 +374,9 @@ impl WorkerState {
             self.emit(WorkerEvent::Warning(warning));
         }
 
-        self.emit(WorkerEvent::Status(format!(
-            "Preparando entorno {}...",
-            resolved.mode.label()
-        )));
-        self.emit(WorkerEvent::Progress(0.05));
-        if let Err(err) = prepare_launcher_target(&resolved, &manifest) {
-            self.emit(WorkerEvent::Error(format!(
-                "Error configurando el launcher: {err}"
-            )));
-            return;
-        }
-
-        // Java + NeoForge step (driven by manifest.minecraft.neoforge_version;
-        // skipped automatically when absent, for Prism, or if already installed & up-to-date)
+        // Java + NeoForge step runs BEFORE writing launcher profiles so the NeoForge installer
+        // cannot clobber `launcher_profiles.json` or leave its default `"neoforge"` profile
+        // ahead of our isolated server profile.
         if let Some(neoforge_version) = manifest.minecraft.neoforge_version.as_deref()
             && should_install_neoforge(
                 &resolved,
@@ -408,7 +397,7 @@ impl WorkerState {
                 "Verificando Java {}...",
                 manifest.minecraft.required_java
             )));
-            self.emit(WorkerEvent::Progress(0.10));
+            self.emit(WorkerEvent::Progress(0.08));
 
             let log_tx = self.event_tx.clone();
             let log_ctx = self.egui_ctx.clone();
@@ -436,7 +425,7 @@ impl WorkerState {
             self.emit(WorkerEvent::Status(format!(
                 "Instalando NeoForge {neoforge_version}..."
             )));
-            self.emit(WorkerEvent::Progress(0.22));
+            self.emit(WorkerEvent::Progress(0.18));
 
             let nf_request = NeoForgeInstallRequest {
                 cache_dir: &app_paths.cache_dir,
@@ -468,6 +457,25 @@ impl WorkerState {
                     return;
                 }
             }
+        }
+
+        self.emit(WorkerEvent::Status(format!(
+            "Preparando entorno {}...",
+            resolved.mode.label()
+        )));
+        self.emit(WorkerEvent::Progress(0.26));
+        if let Err(err) = prepare_launcher_target(&resolved, &manifest) {
+            self.emit(WorkerEvent::Error(format!(
+                "Error configurando el launcher: {err}"
+            )));
+            return;
+        }
+        if resolved.mode == LauncherMode::Standard {
+            self.emit(WorkerEvent::Log(format!(
+                "Perfil '{}' configurado en launcher_profiles.json (instancia aislada en {}). Si el Launcher Oficial estaba abierto, reinicialo.",
+                manifest.server.name,
+                resolved.game_dir.display()
+            )));
         }
 
         // File synchronization step

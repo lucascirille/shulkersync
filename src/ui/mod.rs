@@ -600,6 +600,17 @@ impl ShulkerSyncApp {
                 }
             }
 
+            if self.effective_mode() == LauncherMode::Standard {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Tip: cerrá el Launcher Oficial de Minecraft antes de instalar para evitar que sobrescriba el perfil al cerrarse.",
+                    )
+                    .small()
+                    .color(CHORUS_AMBER),
+                );
+            }
+
             if self.effective_mode() == LauncherMode::PrismInstance
                 && self
                     .target_dir
