@@ -203,9 +203,67 @@ pub fn pill_badge(ui: &mut Ui, text: &str, accent: Color32) {
         });
 }
 
-/// Smooth rounded progress bar tinted with Shulker Violet.
+/// Draws subtle, slow-drifting End/Shulker ambient particles behind the UI cards.
+pub fn draw_end_particles_background(ui: &Ui, rect: Rect) {
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let painter = ui.painter();
+
+    // Soft top-center ambient violet radial glow
+    let glow_center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.14);
+    let glow_radius = rect.width().max(rect.height()) * 0.42;
+    for (scale, alpha) in [(1.0f32, 10u8), (0.65, 14), (0.35, 18)] {
+        painter.circle_filled(
+            glow_center,
+            glow_radius * scale,
+            Color32::from_rgba_unmultiplied(0x9B, 0x6B, 0xFF, alpha),
+        );
+    }
+
+    // 16 deterministic drifting End motes (small diamond/square sparks like Minecraft End particles)
+    const PARTICLE_COUNT: usize = 16;
+    for idx in 0..PARTICLE_COUNT {
+        let seed = (idx as f32 + 1.0) * 1.618_034;
+        let x_base = ((seed * 43.7).fract()).clamp(0.04, 0.96);
+        let speed = 0.018 + (seed * 7.3).fract() * 0.022;
+        let phase = (seed * 19.1).fract();
+        let y_frac = 1.0 - ((time * speed + phase) % 1.0);
+        let sway = ((time * (0.6 + (idx % 4) as f32 * 0.18) + seed * 5.0).sin()) * 14.0;
+
+        let pos = Pos2::new(
+            rect.left() + rect.width() * x_base + sway,
+            rect.top() + rect.height() * y_frac,
+        );
+
+        // Smooth fade in at bottom and fade out at top, plus gentle twinkle
+        let edge_fade = (y_frac * 5.0).min(1.0) * ((1.0 - y_frac) * 5.0).min(1.0);
+        let twinkle = 0.55 + 0.45 * (time * 2.2 + seed * 9.0).sin();
+        let alpha = (edge_fade * twinkle * 70.0).clamp(0.0, 90.0) as u8;
+        if alpha < 4 {
+            continue;
+        }
+
+        let size = 1.8 + (idx % 3) as f32 * 0.9;
+        let color = if idx % 3 == 0 {
+            Color32::from_rgba_unmultiplied(0xED, 0xE9, 0xF8, alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(0xB1, 0x8C, 0xFF, alpha)
+        };
+
+        let mote = Rect::from_center_size(pos, Vec2::splat(size * 2.0));
+        painter.rect_filled(mote, CornerRadius::same(1), color);
+    }
+
+    // Repaint gently (~30fps) so ambient motion stays buttery smooth with negligible CPU usage
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Smooth rounded progress bar tinted with Shulker Violet with eased interpolation and shimmer.
 pub fn shulker_progress_bar(ui: &mut Ui, progress: f32, active: bool) {
-    let clamped = progress.clamp(0.0, 1.0);
+    let target = progress.clamp(0.0, 1.0);
+    let clamped = ui
+        .ctx()
+        .animate_value_with_time(ui.scope_id().with("shulker_progress_ease"), target, 0.22);
     let desired = Vec2::new(ui.available_width(), 10.0);
     let (rect, _response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
@@ -214,9 +272,10 @@ pub fn shulker_progress_bar(ui: &mut Ui, progress: f32, active: bool) {
     painter.rect_filled(rect, radius, PURPUR_ELEVATED);
     painter.rect_stroke(rect, radius, Stroke::new(1.0, SHULKER_SHELL), StrokeKind::Inside);
 
-    if active && clamped <= 0.01 {
+    let time = ui.ctx().input(|i| i.time) as f32;
+
+    if active && target <= 0.01 {
         // Subtle animated indeterminate shimmer while waiting on network/NeoForge.
-        let time = ui.ctx().input(|i| i.time) as f32;
         let pulse = (time * 1.1) % 1.4 - 0.2;
         let seg_w = rect.width() * 0.28;
         let left = (rect.left() + rect.width() * pulse).clamp(rect.left(), rect.right());
@@ -226,40 +285,73 @@ pub fn shulker_progress_bar(ui: &mut Ui, progress: f32, active: bool) {
             painter.rect_filled(bar_rect, radius, SHULKER_VIOLET);
         }
         ui.ctx().request_repaint();
-    } else if clamped > 0.0 {
-        let fill_rect = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.left() + rect.width() * clamped, rect.bottom()),
-        );
-        let fill_color = if clamped >= 0.999 && !active {
+    } else if clamped > 0.001 {
+        let fill_right = rect.left() + rect.width() * clamped;
+        let fill_rect = Rect::from_min_max(rect.min, Pos2::new(fill_right, rect.bottom()));
+        let fill_color = if target >= 0.999 && !active {
             ENDER_EMERALD
         } else {
             SHULKER_VIOLET
         };
         painter.rect_filled(fill_rect, radius, fill_color);
+
+        // Animated light sheen sweeping across active progress bar
+        if active && fill_rect.width() > 24.0 {
+            let sweep = (time * 0.9) % 1.4 - 0.2;
+            let sheen_w = (fill_rect.width() * 0.25).clamp(18.0, 64.0);
+            let s_left = (fill_rect.left() + fill_rect.width() * sweep).max(fill_rect.left());
+            let s_right = (s_left + sheen_w).min(fill_rect.right());
+            if s_right > s_left {
+                let sheen_rect =
+                    Rect::from_min_max(Pos2::new(s_left, fill_rect.top()), Pos2::new(s_right, fill_rect.bottom()));
+                painter.rect_filled(
+                    sheen_rect,
+                    radius,
+                    Color32::from_rgba_unmultiplied(0xED, 0xE9, 0xF8, 65),
+                );
+            }
+            ui.ctx().request_repaint();
+        }
     }
 }
 
 /// Draws the minimalist geometric Shulker Box vector emblem using `egui::Painter`.
 ///
 /// Reflects the current state subtly:
-/// - `Idle`: closed violet shell with central seam & clasp.
-/// - `Working`: slightly parted lid revealing a softly glowing End Pearl core.
-/// - `Synced`: closed shell with an Ender Emerald check badge.
-/// - `Error`: closed shell with a Dragon Rose alert indicator.
+/// - `Idle`: gently levitating closed violet shell with central seam & clasp.
+/// - `Working`: parted lid revealing a glowing End Pearl core and orbiting End sparkles.
+/// - `Synced`: levitating shell with soft Ender Emerald aura and check badge.
+/// - `Error`: shell with a Dragon Rose alert indicator.
 pub fn draw_shulker_emblem(ui: &mut Ui, size: f32, state: EmblemState) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter();
+    let t = ui.ctx().input(|i| i.time) as f32;
 
-    let pad = size * 0.08;
-    let body = rect.shrink(pad);
+    // Gentle levitation bob (classic Shulker feel)
+    let bob_y = match state {
+        EmblemState::Error => 0.0,
+        EmblemState::Working => (t * 3.2).sin() * (size * 0.03),
+        EmblemState::Idle | EmblemState::Synced => (t * 1.8).sin() * (size * 0.025),
+    };
+
+    // Subtle pulsing aura behind the emblem
+    let aura_pulse = 0.5 + 0.5 * (t * 2.2).sin();
+    let aura_color = match state {
+        EmblemState::Synced => Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 26 + (aura_pulse * 18.0) as u8),
+        EmblemState::Error => Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 30),
+        EmblemState::Working => Color32::from_rgba_unmultiplied(0xB1, 0x8C, 0xFF, 38 + (aura_pulse * 26.0) as u8),
+        EmblemState::Idle => Color32::from_rgba_unmultiplied(0x9B, 0x6B, 0xFF, 22 + (aura_pulse * 14.0) as u8),
+    };
+    painter.circle_filled(rect.center() + Vec2::new(0.0, bob_y), size * 0.48, aura_color);
+
+    let pad = size * 0.10;
+    let body = rect.shrink(pad).translate(Vec2::new(0.0, bob_y));
     let corner = CornerRadius::same((size * 0.14).round().clamp(4.0, 12.0) as u8);
 
     // Subtle lift when working to suggest the Shulker lid opening.
     let lid_lift = if state == EmblemState::Working {
-        let t = ui.ctx().input(|i| i.time) as f32;
         ui.ctx().request_repaint();
-        size * (0.06 + 0.025 * (t * 4.0).sin())
+        size * (0.07 + 0.028 * (t * 4.2).sin())
     } else {
         0.0
     };
@@ -271,15 +363,24 @@ pub fn draw_shulker_emblem(ui: &mut Ui, size: f32, state: EmblemState) {
         Pos2::new(body.right(), mid_y - lid_lift * 0.35),
     );
 
-    // Glowing inner core when working (between lid and base).
+    // Glowing inner core & orbiting End sparkles when working.
     if state == EmblemState::Working {
         let core_center = Pos2::new(body.center().x, mid_y - lid_lift * 0.25);
         painter.circle_filled(
             core_center,
-            size * 0.16,
-            Color32::from_rgba_unmultiplied(0xED, 0xE9, 0xF8, 0x55),
+            size * 0.17,
+            Color32::from_rgba_unmultiplied(0xED, 0xE9, 0xF8, 0x66),
         );
         painter.circle_filled(core_center, size * 0.095, END_PEARL);
+
+        for i in 0..3 {
+            let angle = t * 2.8 + (i as f32) * std::f32::consts::TAU / 3.0;
+            let orbit = Pos2::new(
+                rect.center().x + angle.cos() * size * 0.44,
+                rect.center().y + bob_y + angle.sin() * size * 0.22,
+            );
+            painter.circle_filled(orbit, 2.2, END_PEARL);
+        }
     }
 
     // Bottom shell half (deeper purpur shade)

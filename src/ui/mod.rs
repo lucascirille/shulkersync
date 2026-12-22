@@ -13,8 +13,8 @@ use crate::launcher::{
 use crate::manifest::FileCategory;
 use crate::ui::theme::{
     CHORUS_AMBER, DRAGON_ROSE, END_PEARL, END_VOID, ENDER_EMERALD, EmblemState, PURPUR_MIST,
-    SHULKER_VIOLET, SHULKER_VIOLET_HOVER, banner_frame, card_frame, draw_shulker_emblem,
-    pill_badge, primary_button, secondary_button, shulker_progress_bar,
+    SHULKER_VIOLET, SHULKER_VIOLET_HOVER, banner_frame, card_frame, draw_end_particles_background,
+    draw_shulker_emblem, pill_badge, primary_button, secondary_button, shulker_progress_bar,
 };
 
 const MAX_LOG_LINES: usize = 500;
@@ -741,16 +741,25 @@ impl ShulkerSyncApp {
             ui.add_space(10.0);
 
             let toggle_text = if self.show_technical_section {
-                "▾ Ocultar logs técnicos"
+                "- Ocultar logs técnicos"
             } else {
-                "▸ Mostrar logs técnicos"
+                "+ Mostrar logs técnicos"
             };
-            if ui
-                .button(RichText::new(toggle_text).small().color(PURPUR_MIST))
-                .clicked()
-            {
-                self.show_technical_section = !self.show_technical_section;
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new(toggle_text).small().color(PURPUR_MIST))
+                    .clicked()
+                {
+                    self.show_technical_section = !self.show_technical_section;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION")))
+                            .small()
+                            .color(PURPUR_MIST),
+                    );
+                });
+            });
 
             if self.show_technical_section {
                 ui.add_space(8.0);
@@ -815,6 +824,7 @@ impl eframe::App for ShulkerSyncApp {
         CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
+                draw_end_particles_background(ui, ui.max_rect());
                 ui.set_min_size(Vec2::new(480.0, 420.0));
                 self.render_contents(ui);
             });
@@ -826,9 +836,7 @@ fn category_ui_label(category: FileCategory) -> &'static str {
     match category {
         FileCategory::Required => "Obligatorios del servidor",
         FileCategory::ClientMod => "Mods recomendados del cliente",
-        FileCategory::ClientVisuals => {
-            "Mejoras visuales y de realismo (animaciones, packs y shaders)"
-        }
+        FileCategory::ClientVisuals => "Mejoras visuales",
         FileCategory::ClientConfig => "Configuraciones recomendadas",
     }
 }
