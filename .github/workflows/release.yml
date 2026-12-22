@@ -31,44 +31,44 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.asset_name }})
+    name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: shulkersync.exe
-            asset_name: shulkersync-windows-x86_64.exe
-            run_tests: true
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bin_name: shulkersync
-            asset_name: shulkersync-linux-x86_64
-            run_tests: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            bin_name: shulkersync
-            asset_name: shulkersync-macos-aarch64
-            run_tests: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            bin_name: shulkersync
-            asset_name: shulkersync-macos-x86_64
-            run_tests: false
+          - platform: windows
+            os: windows-latest
+            rust_targets: x86_64-pc-windows-msvc
+            test_target: x86_64-pc-windows-msvc
+            builds: "x86_64-pc-windows-msvc:shulkersync.exe:shulkersync-windows-x86_64.exe"
+          - platform: linux
+            os: ubuntu-22.04
+            rust_targets: x86_64-unknown-linux-gnu
+            test_target: x86_64-unknown-linux-gnu
+            builds: "x86_64-unknown-linux-gnu:shulkersync:shulkersync-linux-x86_64"
+          - platform: macos
+            os: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            test_target: aarch64-apple-darwin
+            builds: "aarch64-apple-darwin:shulkersync:shulkersync-macos-aarch64 x86_64-apple-darwin:shulkersync:shulkersync-macos-x86_64"
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}-${{ matrix.rust_targets }}
 
       - name: Install Linux GUI build dependencies
-        if: matrix.os == 'ubuntu-22.04'
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -82,38 +82,39 @@ jobs:
             pkg-config
 
       - name: Run unit tests
-        if: matrix.run_tests
-        run: cargo test --locked --target ${{ matrix.target }}
+        run: cargo test --locked --target ${{ matrix.test_target }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Stage release artifact
+      - name: Build and stage release binaries
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
-          if [[ "${{ matrix.os }}" != "windows-latest" ]]; then
-            chmod +x "dist/${{ matrix.asset_name }}"
-          fi
+          for entry in ${{ matrix.builds }}; do
+            IFS=':' read -r target bin_name asset_name <<< "$entry"
+            echo "::group::Building ${asset_name} (${target})"
+            cargo build --release --locked --target "${target}"
+            cp "target/${target}/release/${bin_name}" "dist/${asset_name}"
+            if [[ "${{ matrix.platform }}" != "windows" ]]; then
+              chmod +x "dist/${asset_name}"
+            fi
+            echo "::endgroup::"
+          done
+          ls -lh dist/
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}
+          name: shulkersync-${{ matrix.platform }}
+          path: dist/*
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release & update.json
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -169,16 +170,28 @@ jobs:
 
           cat update.json
 
-      - name: Create / update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ShulkerSync ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: |
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
             release-assets/shulkersync-windows-x86_64.exe
             release-assets/shulkersync-linux-x86_64
             release-assets/shulkersync-macos-aarch64
             release-assets/shulkersync-macos-x86_64
             release-assets/SHA256SUMS.txt
             release-assets/update.json
+          )
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "$REPO" \
+              --title "ShulkerSync ${TAG}" \
+              --generate-notes
+          fi
