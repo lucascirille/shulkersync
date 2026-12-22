@@ -83,7 +83,7 @@ URL por defecto configurable en build-time (`option_env!("SHULKERSYNC_MANIFEST_U
       "hash_format": "sha256",
       "size": 2048000,
       "side": "client",
-      "category": "client_resourcepack"
+      "category": "client_visuals"
     },
     {
       "path": "config/recommended-client.toml",
@@ -99,9 +99,9 @@ URL por defecto configurable en build-time (`option_env!("SHULKERSYNC_MANIFEST_U
 ```
 *Notas del contrato:*
 - `side`: `"both" | "client" | "server"` (opcional, default `"both"`). Toda entrada con `side == "server"` se descarta siempre.
-- `category`: `"required" | "client_mod" | "client_resourcepack" | "client_config"` (opcional, default `"required"`).
+- `category`: `"required" | "client_mod" | "client_visuals" | "client_config"` (opcional, default `"required"`).
   - `"required"`: se sincroniza siempre.
-  - `"client_mod"`, `"client_resourcepack"`, `"client_config"`: recomendados controlados por checkboxes en la UI (activos por defecto).
+  - `"client_mod"`, `"client_visuals"`, `"client_config"`: recomendados controlados por checkboxes en la UI (activos por defecto).
 
 ### 2.2 Manifiesto de actualización del instalador (`update.json`)
 URL fija y confiable inyectada en build-time (`option_env!("SHULKERSYNC_UPDATE_URL")`, con fallback en `src/config.rs`). Nunca puede ser sobrescrita por `manifest.json` por seguridad.
@@ -131,7 +131,7 @@ URL fija y confiable inyectada en build-time (`option_env!("SHULKERSYNC_UPDATE_U
   "server_slug": "nombre-del-servidor",
   "minecraft_version": "1.21.1",
   "neoforge_version": "21.1.268",
-  "enabled_categories": ["client_mod", "client_resourcepack", "client_config"],
+  "enabled_categories": ["client_mod", "client_visuals", "client_config"],
   "files": {
     "mods/lithium-neoforge-0.15.4+mc1.21.1.jar": {
       "hash": "abc123...",
@@ -228,7 +228,7 @@ Orden estricto de detección automática sobre la ruta elegida por el usuario (c
   - En Windows aplicar `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) en todos los subprocesos.
 
 ### 5.4 `sync.rs`
-- **Resolución de archivos objetivo:** Incluir siempre `category == "required"` más los archivos cuya categoría opcional (`client_mod`, `client_resourcepack`, `client_config`) esté activada por el usuario.
+- **Resolución de archivos objetivo:** Incluir siempre `category == "required"` más los archivos cuya categoría opcional (`client_mod`, `client_visuals`, `client_config`) esté activada por el usuario.
 - **Cálculo de Diff:**
   - **Eliminar:** Archivos presentes en el lockfile previo que ya no estén en los archivos objetivo (incluyendo recomendados desactivados por el usuario) y NO figuren en `preserve_files`. Nunca borrar archivos ajenos no trackeados.
   - **Preservar:** Si un archivo figura en `preserve_files` y ya existe en disco, omitirlo siempre.

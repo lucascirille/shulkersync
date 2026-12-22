@@ -1,0 +1,398 @@
+use egui::{
+    Button, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, TextStyle, Ui, Vec2, Visuals,
+};
+
+/// End Void — Main application background (`#111018`).
+pub const END_VOID: Color32 = Color32::from_rgb(0x11, 0x10, 0x18);
+/// Purpur Dark — Card / elevated surface background (`#1B1826`).
+pub const PURPUR_DARK: Color32 = Color32::from_rgb(0x1B, 0x18, 0x26);
+/// Slightly lifted surface for inputs, chips, and secondary buttons (`#242034`).
+pub const PURPUR_ELEVATED: Color32 = Color32::from_rgb(0x24, 0x20, 0x34);
+/// Shulker Shell — Borders and dividers (`#2E2842`).
+pub const SHULKER_SHELL: Color32 = Color32::from_rgb(0x2E, 0x28, 0x42);
+
+/// Shulker Violet — Primary accent (`#9B6BFF`).
+pub const SHULKER_VIOLET: Color32 = Color32::from_rgb(0x9B, 0x6B, 0xFF);
+/// Shulker Violet Hover (`#B18CFF`).
+pub const SHULKER_VIOLET_HOVER: Color32 = Color32::from_rgb(0xB1, 0x8C, 0xFF);
+/// Shulker Violet Active (`#7C4DFF`).
+pub const SHULKER_VIOLET_ACTIVE: Color32 = Color32::from_rgb(0x7C, 0x4D, 0xFF);
+/// Deep Shulker Shade for emblem shading (`#5B35B5`).
+pub const SHULKER_DEEP: Color32 = Color32::from_rgb(0x5B, 0x35, 0xB5);
+
+/// End Pearl — Primary text (`#EDE9F8`).
+pub const END_PEARL: Color32 = Color32::from_rgb(0xED, 0xE9, 0xF8);
+/// Purpur Mist — Secondary / muted text (`#9A92B2`).
+pub const PURPUR_MIST: Color32 = Color32::from_rgb(0x9A, 0x92, 0xB2);
+
+/// Ender Emerald — Synced / success state (`#34D399`).
+pub const ENDER_EMERALD: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+/// Chorus Amber — Warning state (`#FBBF24`).
+pub const CHORUS_AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+/// Dragon Rose — Error state (`#F87171`).
+pub const DRAGON_ROSE: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
+
+pub const CARD_RADIUS: u8 = 10;
+pub const CONTROL_RADIUS: u8 = 8;
+pub const PILL_RADIUS: u8 = 12;
+
+/// Visual state reflected subtly by the Shulker Box vector emblem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmblemState {
+    Idle,
+    Working,
+    Synced,
+    Error,
+}
+
+/// Applies the ShulkerSync End/Purpur dark theme, typography scale, and breathable spacing.
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = Visuals::dark();
+    visuals.panel_fill = END_VOID;
+    visuals.window_fill = PURPUR_DARK;
+    visuals.extreme_bg_color = Color32::from_rgb(0x0D, 0x0C, 0x13);
+    visuals.faint_bg_color = PURPUR_ELEVATED;
+    visuals.override_text_color = Some(END_PEARL);
+    visuals.hyperlink_color = SHULKER_VIOLET_HOVER;
+    visuals.warn_fg_color = CHORUS_AMBER;
+    visuals.error_fg_color = DRAGON_ROSE;
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x9B, 0x6B, 0xFF, 0x55);
+    visuals.selection.stroke = Stroke::new(1.0, SHULKER_VIOLET);
+
+    visuals.widgets.noninteractive.bg_fill = PURPUR_DARK;
+    visuals.widgets.noninteractive.weak_bg_fill = PURPUR_DARK;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, SHULKER_SHELL);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, END_PEARL);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.inactive.bg_fill = PURPUR_ELEVATED;
+    visuals.widgets.inactive.weak_bg_fill = PURPUR_ELEVATED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, SHULKER_SHELL);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, END_PEARL);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2D, 0x27, 0x42);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2D, 0x27, 0x42);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, SHULKER_VIOLET);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, END_PEARL);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.active.bg_fill = SHULKER_VIOLET_ACTIVE;
+    visuals.widgets.active.weak_bg_fill = SHULKER_VIOLET_ACTIVE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, SHULKER_VIOLET_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, END_PEARL);
+    visuals.widgets.active.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.open.bg_fill = PURPUR_ELEVATED;
+    visuals.widgets.open.weak_bg_fill = PURPUR_ELEVATED;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, SHULKER_VIOLET);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, END_PEARL);
+    visuals.widgets.open.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.window_corner_radius = CornerRadius::same(CARD_RADIUS);
+    visuals.window_stroke = Stroke::new(1.0, SHULKER_SHELL);
+    visuals.menu_corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(14.0, 9.0);
+        style.spacing.window_margin = Margin::same(16);
+        style.spacing.interact_size.y = 32.0;
+
+        style
+            .text_styles
+            .insert(TextStyle::Heading, FontId::proportional(20.0));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.0));
+    });
+}
+
+/// Standard rounded card container using Purpur Dark surface and Shulker Shell border.
+pub fn card_frame() -> Frame {
+    Frame::new()
+        .fill(PURPUR_DARK)
+        .stroke(Stroke::new(1.0, SHULKER_SHELL))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::symmetric(16, 14))
+}
+
+/// Tinted banner container for conditional updates, warnings, or errors.
+pub fn banner_frame(accent: Color32) -> Frame {
+    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
+    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140);
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::symmetric(14, 10))
+}
+
+/// Primary Shulker Violet action button with generous vertical padding and hover/active feedback.
+pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.weak_bg_fill = SHULKER_VIOLET;
+        widgets.inactive.bg_fill = SHULKER_VIOLET;
+        widgets.inactive.bg_stroke = Stroke::new(1.0, SHULKER_VIOLET_HOVER);
+
+        widgets.hovered.weak_bg_fill = SHULKER_VIOLET_HOVER;
+        widgets.hovered.bg_fill = SHULKER_VIOLET_HOVER;
+        widgets.hovered.bg_stroke = Stroke::new(1.0, END_PEARL);
+
+        widgets.active.weak_bg_fill = SHULKER_VIOLET_ACTIVE;
+        widgets.active.bg_fill = SHULKER_VIOLET_ACTIVE;
+        widgets.active.bg_stroke = Stroke::new(1.0, SHULKER_VIOLET_HOVER);
+
+        let text = RichText::new(label)
+            .strong()
+            .size(14.5)
+            .color(if enabled { END_PEARL } else { PURPUR_MIST });
+
+        ui.add_enabled(
+            enabled,
+            Button::new(text)
+                .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                .min_size(Vec2::new(136.0, 38.0)),
+        )
+    })
+    .inner
+}
+
+/// Secondary button styled in Purpur Elevated with Shulker Shell border.
+pub fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let text = RichText::new(label)
+        .size(13.5)
+        .color(if enabled { END_PEARL } else { PURPUR_MIST });
+    ui.add_enabled(
+        enabled,
+        Button::new(text)
+            .fill(PURPUR_ELEVATED)
+            .stroke(Stroke::new(1.0, SHULKER_SHELL))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+            .min_size(Vec2::new(96.0, 38.0)),
+    )
+}
+
+/// Compact rounded pill badge for versions or launcher mode chips.
+pub fn pill_badge(ui: &mut Ui, text: &str, accent: Color32) {
+    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
+    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120);
+
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(PILL_RADIUS))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.0).strong().color(accent));
+        });
+}
+
+/// Smooth rounded progress bar tinted with Shulker Violet.
+pub fn shulker_progress_bar(ui: &mut Ui, progress: f32, active: bool) {
+    let clamped = progress.clamp(0.0, 1.0);
+    let desired = Vec2::new(ui.available_width(), 10.0);
+    let (rect, _response) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter();
+
+    let radius = CornerRadius::same(5);
+    painter.rect_filled(rect, radius, PURPUR_ELEVATED);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, SHULKER_SHELL), StrokeKind::Inside);
+
+    if active && clamped <= 0.01 {
+        // Subtle animated indeterminate shimmer while waiting on network/NeoForge.
+        let time = ui.ctx().input(|i| i.time) as f32;
+        let pulse = (time * 1.1) % 1.4 - 0.2;
+        let seg_w = rect.width() * 0.28;
+        let left = (rect.left() + rect.width() * pulse).clamp(rect.left(), rect.right());
+        let right = (left + seg_w).min(rect.right());
+        if right > left {
+            let bar_rect = Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom()));
+            painter.rect_filled(bar_rect, radius, SHULKER_VIOLET);
+        }
+        ui.ctx().request_repaint();
+    } else if clamped > 0.0 {
+        let fill_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.left() + rect.width() * clamped, rect.bottom()),
+        );
+        let fill_color = if clamped >= 0.999 && !active {
+            ENDER_EMERALD
+        } else {
+            SHULKER_VIOLET
+        };
+        painter.rect_filled(fill_rect, radius, fill_color);
+    }
+}
+
+/// Draws the minimalist geometric Shulker Box vector emblem using `egui::Painter`.
+///
+/// Reflects the current state subtly:
+/// - `Idle`: closed violet shell with central seam & clasp.
+/// - `Working`: slightly parted lid revealing a softly glowing End Pearl core.
+/// - `Synced`: closed shell with an Ender Emerald check badge.
+/// - `Error`: closed shell with a Dragon Rose alert indicator.
+pub fn draw_shulker_emblem(ui: &mut Ui, size: f32, state: EmblemState) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+
+    let pad = size * 0.08;
+    let body = rect.shrink(pad);
+    let corner = CornerRadius::same((size * 0.14).round().clamp(4.0, 12.0) as u8);
+
+    // Subtle lift when working to suggest the Shulker lid opening.
+    let lid_lift = if state == EmblemState::Working {
+        let t = ui.ctx().input(|i| i.time) as f32;
+        ui.ctx().request_repaint();
+        size * (0.06 + 0.025 * (t * 4.0).sin())
+    } else {
+        0.0
+    };
+
+    let mid_y = body.center().y;
+    let bottom_rect = Rect::from_min_max(Pos2::new(body.left(), mid_y), body.max);
+    let top_rect = Rect::from_min_max(
+        Pos2::new(body.left(), body.top() - lid_lift),
+        Pos2::new(body.right(), mid_y - lid_lift * 0.35),
+    );
+
+    // Glowing inner core when working (between lid and base).
+    if state == EmblemState::Working {
+        let core_center = Pos2::new(body.center().x, mid_y - lid_lift * 0.25);
+        painter.circle_filled(
+            core_center,
+            size * 0.16,
+            Color32::from_rgba_unmultiplied(0xED, 0xE9, 0xF8, 0x55),
+        );
+        painter.circle_filled(core_center, size * 0.095, END_PEARL);
+    }
+
+    // Bottom shell half (deeper purpur shade)
+    painter.rect_filled(bottom_rect, corner, SHULKER_DEEP);
+    painter.rect_stroke(
+        bottom_rect,
+        corner,
+        Stroke::new(1.5, SHULKER_VIOLET_HOVER),
+        StrokeKind::Inside,
+    );
+
+    // Top shell lid (primary Shulker Violet)
+    painter.rect_filled(top_rect, corner, SHULKER_VIOLET);
+    painter.rect_stroke(
+        top_rect,
+        corner,
+        Stroke::new(1.5, END_PEARL.linear_multiply(0.85)),
+        StrokeKind::Inside,
+    );
+
+    // Top-left geometric highlight bevel
+    let highlight_rect = Rect::from_min_max(
+        Pos2::new(top_rect.left() + size * 0.10, top_rect.top() + size * 0.08),
+        Pos2::new(top_rect.right() - size * 0.10, top_rect.top() + size * 0.18),
+    );
+    painter.rect_filled(
+        highlight_rect,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(0xED, 0xE9, 0xF8, 0x45),
+    );
+
+    // Central horizontal seam & geometric Shulker clasp when closed
+    if state != EmblemState::Working {
+        painter.line_segment(
+            [Pos2::new(body.left() + 2.0, mid_y), Pos2::new(body.right() - 2.0, mid_y)],
+            Stroke::new(2.0, END_VOID),
+        );
+        let clasp = Rect::from_center_size(
+            Pos2::new(body.center().x, mid_y),
+            Vec2::new(size * 0.20, size * 0.14),
+        );
+        painter.rect_filled(clasp, CornerRadius::same(3), END_PEARL);
+        painter.rect_stroke(
+            clasp,
+            CornerRadius::same(3),
+            Stroke::new(1.0, END_VOID),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Status corner badge for Synced / Error
+    let badge_center = Pos2::new(rect.right() - size * 0.17, rect.bottom() - size * 0.17);
+    let badge_radius = size * 0.17;
+    match state {
+        EmblemState::Synced => {
+            painter.circle_filled(badge_center, badge_radius + 1.5, END_VOID);
+            painter.circle_filled(badge_center, badge_radius, ENDER_EMERALD);
+            let r = badge_radius * 0.55;
+            let p1 = Pos2::new(badge_center.x - r * 0.85, badge_center.y + r * 0.05);
+            let p2 = Pos2::new(badge_center.x - r * 0.15, badge_center.y + r * 0.75);
+            let p3 = Pos2::new(badge_center.x + r * 0.90, badge_center.y - r * 0.65);
+            painter.line_segment([p1, p2], Stroke::new(2.0, END_VOID));
+            painter.line_segment([p2, p3], Stroke::new(2.0, END_VOID));
+        }
+        EmblemState::Error => {
+            painter.circle_filled(badge_center, badge_radius + 1.5, END_VOID);
+            painter.circle_filled(badge_center, badge_radius, DRAGON_ROSE);
+            let r = badge_radius * 0.45;
+            painter.line_segment(
+                [
+                    Pos2::new(badge_center.x - r, badge_center.y - r),
+                    Pos2::new(badge_center.x + r, badge_center.y + r),
+                ],
+                Stroke::new(2.0, END_VOID),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(badge_center.x + r, badge_center.y - r),
+                    Pos2::new(badge_center.x - r, badge_center.y + r),
+                ],
+                Stroke::new(2.0, END_VOID),
+            );
+        }
+        EmblemState::Idle | EmblemState::Working => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_matches_spec_hex_values() {
+        assert_eq!(END_VOID, Color32::from_rgb(0x11, 0x10, 0x18));
+        assert_eq!(PURPUR_DARK, Color32::from_rgb(0x1B, 0x18, 0x26));
+        assert_eq!(SHULKER_SHELL, Color32::from_rgb(0x2E, 0x28, 0x42));
+        assert_eq!(SHULKER_VIOLET, Color32::from_rgb(0x9B, 0x6B, 0xFF));
+        assert_eq!(SHULKER_VIOLET_HOVER, Color32::from_rgb(0xB1, 0x8C, 0xFF));
+        assert_eq!(SHULKER_VIOLET_ACTIVE, Color32::from_rgb(0x7C, 0x4D, 0xFF));
+        assert_eq!(END_PEARL, Color32::from_rgb(0xED, 0xE9, 0xF8));
+        assert_eq!(PURPUR_MIST, Color32::from_rgb(0x9A, 0x92, 0xB2));
+        assert_eq!(ENDER_EMERALD, Color32::from_rgb(0x34, 0xD3, 0x99));
+        assert_eq!(CHORUS_AMBER, Color32::from_rgb(0xFB, 0xBF, 0x24));
+        assert_eq!(DRAGON_ROSE, Color32::from_rgb(0xF8, 0x71, 0x71));
+    }
+
+    #[test]
+    fn apply_theme_configures_dark_visuals() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let visuals = ctx.style_of(egui::Theme::Dark).visuals.clone();
+        assert!(visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, END_VOID);
+        assert_eq!(visuals.window_fill, PURPUR_DARK);
+    }
+}

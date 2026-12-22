@@ -1,0 +1,713 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+use eframe::egui;
+use tokio::sync::mpsc;
+use tokio::time::{MissedTickBehavior, interval};
+
+use shulkersync::config::{
+    APP_NAME, AppPaths, MANIFEST_POLL_INTERVAL_SECS, load_preferences, update_url,
+};
+use shulkersync::java::ensure_java;
+use shulkersync::launcher::{
+    LauncherMode, check_tlauncher_untracked_mods_warning, prepare_launcher_target,
+    resolve_launcher_target,
+};
+use shulkersync::manifest::{FileCategory, Manifest, build_http_client, fetch_manifest};
+use shulkersync::neoforge::{
+    NeoForgeInstallOutcome, NeoForgeInstallRequest, ensure_neoforge_installed,
+    should_install_neoforge,
+};
+use shulkersync::options_txt::{OptionsTxtOutcome, sync_resource_packs_in_options_txt};
+use shulkersync::servers_dat::{ServersDatOutcome, ensure_server_in_servers_dat};
+use shulkersync::sync::{SyncOptions, SyncProgress, load_lockfile, plan_sync, sync_instance};
+use shulkersync::ui::{PackSummary, ShulkerSyncApp, UiCommand, UpdateInfo, WorkerEvent, theme};
+use shulkersync::updater::{
+    apply_self_update_and_relaunch, check_for_update, download_and_verify_update,
+};
+
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize Tokio runtime")?;
+
+    let paths = AppPaths::resolve().ok();
+    let prefs = paths
+        .as_ref()
+        .and_then(|p| load_preferences(&p.preferences_path()).ok())
+        .unwrap_or_default();
+
+    let initial_manifest_url = prefs.effective_manifest_url().map(ToOwned::to_owned);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<WorkerEvent>();
+
+    let tokio_handle = runtime.handle().clone();
+    let worker_handle = runtime.handle().clone();
+    let worker_paths = paths.clone();
+
+    let native_options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: egui::ViewportBuilder::default()
+            .with_title(APP_NAME)
+            .with_inner_size([640.0, 680.0])
+            .with_min_inner_size([520.0, 520.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        APP_NAME,
+        native_options,
+        Box::new(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::apply_theme(&cc.egui_ctx);
+
+            let worker_ctx = cc.egui_ctx.clone();
+            worker_handle.spawn(run_worker(
+                cmd_rx,
+                event_tx,
+                worker_ctx,
+                worker_paths,
+                initial_manifest_url,
+            ));
+
+            Ok(Box::new(ShulkerSyncApp::new(
+                cmd_tx,
+                event_rx,
+                tokio_handle,
+                paths,
+                prefs,
+            )))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("eframe failed to launch window: {err}"))?;
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct CheckContext {
+    target_dir: Option<PathBuf>,
+    mode_override: Option<LauncherMode>,
+    enabled_categories: Vec<FileCategory>,
+}
+
+struct WorkerState {
+    client: reqwest::Client,
+    paths: Option<AppPaths>,
+    manifest_url: Option<String>,
+    cached_manifest: Option<Manifest>,
+    available_update: Option<UpdateInfo>,
+    last_check: Option<CheckContext>,
+    last_summary: Option<PackSummary>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    egui_ctx: egui::Context,
+}
+
+impl WorkerState {
+    fn emit(&self, event: WorkerEvent) {
+        let _ = self.event_tx.send(event);
+        self.egui_ctx.request_repaint();
+    }
+
+    async fn fetch_and_cache_manifest(&mut self, silent: bool) -> Result<Manifest, String> {
+        let Some(url) = self
+            .manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            return Err("No hay una URL de manifiesto configurada.".to_string());
+        };
+
+        if !silent {
+            self.emit(WorkerEvent::Log(
+                "Consultando manifiesto del servidor...".to_string(),
+            ));
+        }
+        let manifest = fetch_manifest(&self.client, url)
+            .await
+            .map_err(|err| format!("Error al cargar manifest.json: {err}"))?;
+        self.cached_manifest = Some(manifest.clone());
+        Ok(manifest)
+    }
+
+    async fn compute_pack_summary(
+        &self,
+        manifest: &Manifest,
+        ctx: &CheckContext,
+        emit_warnings: bool,
+    ) -> PackSummary {
+        let (pending_changes, has_existing_install) = if let Some(root_dir) = &ctx.target_dir {
+            let resolved = resolve_launcher_target(root_dir, ctx.mode_override, manifest);
+            match load_lockfile(&resolved.game_dir).await {
+                Ok(prev_lock) => {
+                    let has_install = prev_lock.is_some();
+                    match plan_sync(
+                        &resolved.game_dir,
+                        manifest,
+                        &ctx.enabled_categories,
+                        prev_lock.as_ref(),
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(plan) => (Some(plan.total_changes()), has_install),
+                        Err(err) => {
+                            if emit_warnings {
+                                self.emit(WorkerEvent::Warning(format!(
+                                    "No se pudo calcular el diff local: {err}"
+                                )));
+                            }
+                            (None, has_install)
+                        }
+                    }
+                }
+                Err(err) => {
+                    if emit_warnings {
+                        self.emit(WorkerEvent::Warning(format!(
+                            "No se pudo leer el lockfile previo: {err}"
+                        )));
+                    }
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
+        };
+
+        PackSummary {
+            server_name: manifest.server.name.clone(),
+            server_slug: manifest.server.slug.clone(),
+            minecraft_version: manifest.minecraft.version.clone(),
+            neoforge_version: manifest.minecraft.neoforge_version.clone(),
+            required_java: manifest.minecraft.required_java,
+            available_optional_categories: manifest.available_optional_categories(),
+            pending_changes,
+            has_existing_install,
+        }
+    }
+
+    async fn handle_check_remote(
+        &mut self,
+        target_dir: Option<PathBuf>,
+        mode_override: Option<LauncherMode>,
+        enabled_categories: Vec<FileCategory>,
+    ) {
+        let ctx = CheckContext {
+            target_dir,
+            mode_override,
+            enabled_categories,
+        };
+        self.last_check = Some(ctx.clone());
+
+        let manifest = match self.fetch_and_cache_manifest(false).await {
+            Ok(m) => m,
+            Err(err) => {
+                self.emit(WorkerEvent::Error(err));
+                return;
+            }
+        };
+
+        let summary = self.compute_pack_summary(&manifest, &ctx, true).await;
+        self.last_summary = Some(summary.clone());
+        self.emit(WorkerEvent::PackSummary(summary));
+    }
+
+    async fn handle_background_poll(&mut self) {
+        let Some(ctx) = self.last_check.clone() else {
+            return;
+        };
+
+        let prev_manifest = self.cached_manifest.clone();
+        let Ok(manifest) = self.fetch_and_cache_manifest(true).await else {
+            return;
+        };
+
+        let summary = self.compute_pack_summary(&manifest, &ctx, false).await;
+        let manifest_changed = prev_manifest.as_ref() != Some(&manifest);
+        let summary_changed = self.last_summary.as_ref() != Some(&summary);
+
+        if manifest_changed || summary_changed {
+            self.last_summary = Some(summary.clone());
+            self.emit(WorkerEvent::Log(
+                "Actualización detectada automáticamente en el servidor.".to_string(),
+            ));
+            self.emit(WorkerEvent::PackSummary(summary));
+        }
+    }
+
+    async fn check_self_update_silently(&mut self) {
+        let Some(url) = update_url() else {
+            return;
+        };
+
+        match check_for_update(&self.client, url, env!("CARGO_PKG_VERSION")).await {
+            Ok(Some(info)) => {
+                if self.available_update.as_ref() != Some(&info) {
+                    self.available_update = Some(info.clone());
+                    self.emit(WorkerEvent::UpdateAvailable(info));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.emit(WorkerEvent::Log(format!(
+                    "[WARN] No se pudo verificar actualizaciones de {APP_NAME}: {err}"
+                )));
+            }
+        }
+    }
+
+    async fn handle_apply_self_update(&mut self) {
+        let Some(update) = self.available_update.clone() else {
+            self.emit(WorkerEvent::Error(
+                "No hay ninguna actualización pendiente para aplicar.".to_string(),
+            ));
+            return;
+        };
+
+        let Some(app_paths) = self.paths.clone() else {
+            self.emit(WorkerEvent::Error(
+                "No se pudo determinar la carpeta de caché para descargar la actualización."
+                    .to_string(),
+            ));
+            return;
+        };
+
+        self.emit(WorkerEvent::Status(format!(
+            "Descargando {APP_NAME} v{}...",
+            update.latest_version
+        )));
+        self.emit(WorkerEvent::Progress(0.05));
+
+        let prog_tx = self.event_tx.clone();
+        let prog_ctx = self.egui_ctx.clone();
+        let staged_path = match download_and_verify_update(
+            &self.client,
+            &app_paths.update_cache_dir(),
+            &update,
+            move |frac| {
+                let _ = prog_tx.send(WorkerEvent::Progress(0.05 + 0.85 * frac));
+                prog_ctx.request_repaint();
+            },
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(err) => {
+                self.emit(WorkerEvent::Error(format!(
+                    "Error verificando la actualización de {APP_NAME}: {err}"
+                )));
+                return;
+            }
+        };
+
+        self.emit(WorkerEvent::Status(format!(
+            "Aplicando actualización v{} y reiniciando...",
+            update.latest_version
+        )));
+        self.emit(WorkerEvent::Progress(0.95));
+
+        match apply_self_update_and_relaunch(&staged_path) {
+            Ok(()) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                self.emit(WorkerEvent::Error(format!(
+                    "No se pudo reemplazar el ejecutable: {err}"
+                )));
+            }
+        }
+    }
+
+    async fn handle_sync(
+        &mut self,
+        path: PathBuf,
+        mode: LauncherMode,
+        enabled_categories: Vec<FileCategory>,
+        repair: bool,
+    ) {
+        let manifest = match self.cached_manifest.clone() {
+            Some(m) => m,
+            None => match self.fetch_and_cache_manifest(false).await {
+                Ok(m) => m,
+                Err(err) => {
+                    self.emit(WorkerEvent::Error(err));
+                    return;
+                }
+            },
+        };
+
+        self.last_check = Some(CheckContext {
+            target_dir: Some(path.clone()),
+            mode_override: Some(mode),
+            enabled_categories: enabled_categories.clone(),
+        });
+
+        let resolved = resolve_launcher_target(&path, Some(mode), &manifest);
+
+        let previous_lockfile = match load_lockfile(&resolved.game_dir).await {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.emit(WorkerEvent::Warning(format!(
+                    "Lockfile previo inválido, se recreará al finalizar: {err}"
+                )));
+                None
+            }
+        };
+
+        // Check TLauncher untracked mods warning before touching files
+        let mut tracked_paths: HashSet<String> = manifest
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        if let Some(lock) = &previous_lockfile {
+            tracked_paths.extend(lock.files.keys().cloned());
+        }
+        if let Ok(Some(warning)) = check_tlauncher_untracked_mods_warning(&resolved, &tracked_paths)
+        {
+            self.emit(WorkerEvent::Warning(warning));
+        }
+
+        self.emit(WorkerEvent::Status(format!(
+            "Preparando entorno {}...",
+            resolved.mode.label()
+        )));
+        self.emit(WorkerEvent::Progress(0.05));
+        if let Err(err) = prepare_launcher_target(&resolved, &manifest) {
+            self.emit(WorkerEvent::Error(format!(
+                "Error configurando el launcher: {err}"
+            )));
+            return;
+        }
+
+        // Java + NeoForge step (driven by manifest.minecraft.neoforge_version;
+        // skipped automatically when absent, for Prism, or if already installed & up-to-date)
+        if let Some(neoforge_version) = manifest.minecraft.neoforge_version.as_deref()
+            && should_install_neoforge(
+                &resolved,
+                Some(neoforge_version),
+                previous_lockfile.as_ref(),
+                repair,
+            )
+        {
+            let Some(app_paths) = self.paths.clone() else {
+                self.emit(WorkerEvent::Error(
+                    "No se pudo determinar la carpeta de caché del sistema para Java/NeoForge."
+                        .to_string(),
+                ));
+                return;
+            };
+
+            self.emit(WorkerEvent::Status(format!(
+                "Verificando Java {}...",
+                manifest.minecraft.required_java
+            )));
+            self.emit(WorkerEvent::Progress(0.10));
+
+            let log_tx = self.event_tx.clone();
+            let log_ctx = self.egui_ctx.clone();
+            let java_install = match ensure_java(
+                &self.client,
+                &app_paths.jre_cache_dir(),
+                manifest.minecraft.required_java,
+                move |line| {
+                    let _ = log_tx.send(WorkerEvent::Log(line));
+                    log_ctx.request_repaint();
+                },
+            )
+            .await
+            {
+                Ok(j) => j,
+                Err(err) => {
+                    self.emit(WorkerEvent::Error(format!(
+                        "Error preparando Java {}: {err}",
+                        manifest.minecraft.required_java
+                    )));
+                    return;
+                }
+            };
+
+            self.emit(WorkerEvent::Status(format!(
+                "Instalando NeoForge {neoforge_version}..."
+            )));
+            self.emit(WorkerEvent::Progress(0.22));
+
+            let nf_request = NeoForgeInstallRequest {
+                cache_dir: &app_paths.cache_dir,
+                java_bin: &java_install.executable,
+                target: &resolved,
+                neoforge_version: Some(neoforge_version),
+                previous_lockfile: previous_lockfile.as_ref(),
+                force_repair: repair,
+            };
+
+            let log_tx = self.event_tx.clone();
+            let log_ctx = self.egui_ctx.clone();
+            match ensure_neoforge_installed(&self.client, &nf_request, move |line| {
+                let _ = log_tx.send(WorkerEvent::Log(line));
+                log_ctx.request_repaint();
+            })
+            .await
+            {
+                Ok(NeoForgeInstallOutcome::Installed { .. }) => {
+                    self.emit(WorkerEvent::Log(format!(
+                        "NeoForge {neoforge_version} instalado correctamente."
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.emit(WorkerEvent::Error(format!(
+                        "Error instalando NeoForge: {err}"
+                    )));
+                    return;
+                }
+            }
+        }
+
+        // File synchronization step
+        self.emit(WorkerEvent::Status("Sincronizando archivos del servidor...".to_string()));
+        self.emit(WorkerEvent::Progress(0.30));
+
+        let sync_options = SyncOptions {
+            force_repair: repair,
+            ..SyncOptions::default()
+        };
+
+        let prog_tx = self.event_tx.clone();
+        let prog_ctx = self.egui_ctx.clone();
+        match sync_instance(
+            &self.client,
+            &resolved.game_dir,
+            &manifest,
+            &enabled_categories,
+            &sync_options,
+            move |progress_event| {
+                match progress_event {
+                    SyncProgress::Deleting { path } => {
+                        let _ = prog_tx.send(WorkerEvent::Log(format!("Eliminando {path}")));
+                    }
+                    SyncProgress::Downloading {
+                        path,
+                        completed,
+                        total,
+                    } => {
+                        let frac = if total > 0 {
+                            0.30 + 0.68 * (completed as f32 / total as f32)
+                        } else {
+                            0.95
+                        };
+                        let _ = prog_tx.send(WorkerEvent::Progress(frac));
+                        let _ = prog_tx.send(WorkerEvent::Status(format!(
+                            "Desempacando {completed}/{total}: {path}"
+                        )));
+                    }
+                    SyncProgress::CompletedFile {
+                        path,
+                        completed,
+                        total,
+                    } => {
+                        let frac = if total > 0 {
+                            0.30 + 0.68 * (completed as f32 / total as f32)
+                        } else {
+                            0.98
+                        };
+                        let _ = prog_tx.send(WorkerEvent::Progress(frac));
+                        let _ = prog_tx.send(WorkerEvent::Log(format!(
+                            "Verificado ({completed}/{total}): {path}"
+                        )));
+                    }
+                    SyncProgress::Retrying {
+                        path,
+                        attempt,
+                        reason,
+                    } => {
+                        let _ = prog_tx.send(WorkerEvent::Log(format!(
+                            "Reintento #{attempt} para {path}: {reason}"
+                        )));
+                    }
+                }
+                prog_ctx.request_repaint();
+            },
+        )
+        .await
+        {
+            Ok(report) => {
+                if let Some(address) = manifest.server.address.as_deref() {
+                    match ensure_server_in_servers_dat(
+                        &resolved.game_dir,
+                        &manifest.server.name,
+                        address,
+                    ) {
+                        Ok(ServersDatOutcome::Created) => {
+                            self.emit(WorkerEvent::Log(format!(
+                                "servers.dat creado con '{}' ({address}).",
+                                manifest.server.name
+                            )));
+                        }
+                        Ok(ServersDatOutcome::Added) => {
+                            self.emit(WorkerEvent::Log(format!(
+                                "Servidor '{}' ({address}) agregado a servers.dat (conservando tus otros servidores).",
+                                manifest.server.name
+                            )));
+                        }
+                        Ok(ServersDatOutcome::AlreadyPresent) => {
+                            self.emit(WorkerEvent::Log(format!(
+                                "El servidor ({address}) ya figuraba en servers.dat."
+                            )));
+                        }
+                        Err(err) => {
+                            self.emit(WorkerEvent::Warning(format!(
+                                "No se pudo actualizar servers.dat (tu archivo existente no fue modificado): {err}"
+                            )));
+                        }
+                    }
+                }
+
+                let enabled_rp_paths: Vec<String> = manifest
+                    .files_for_categories(&enabled_categories)
+                    .into_iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+                let mut removed_rp_paths: Vec<String> = report.deleted.clone();
+                for file in &manifest.files {
+                    if file.category.is_optional() && !enabled_categories.contains(&file.category) {
+                        removed_rp_paths.push(file.path.clone());
+                    }
+                }
+                match sync_resource_packs_in_options_txt(
+                    &resolved.game_dir,
+                    &enabled_rp_paths,
+                    &removed_rp_paths,
+                ) {
+                    Ok(OptionsTxtOutcome::Created { added }) => {
+                        self.emit(WorkerEvent::Log(format!(
+                            "options.txt creado con {} resourcepack(s) activado(s).",
+                            added.len()
+                        )));
+                    }
+                    Ok(OptionsTxtOutcome::Updated { added, removed }) => {
+                        self.emit(WorkerEvent::Log(format!(
+                            "options.txt actualizado: {} resourcepack(s) activado(s), {} desactivado(s).",
+                            added.len(),
+                            removed.len()
+                        )));
+                    }
+                    Ok(OptionsTxtOutcome::Unchanged) => {}
+                    Err(err) => {
+                        self.emit(WorkerEvent::Warning(format!(
+                            "No se pudo actualizar resourcePacks en options.txt (tu archivo no fue modificado): {err}"
+                        )));
+                    }
+                }
+
+                if resolved.mode == LauncherMode::TLauncher
+                    && let Some(nf_ver) = manifest.minecraft.neoforge_version.as_deref()
+                {
+                    self.emit(WorkerEvent::Log(format!(
+                        "TLauncher listo: abrí (o reiniciá) TLauncher con la versión neoforge-{nf_ver} para jugar."
+                    )));
+                }
+
+                if let Some(ctx) = self.last_check.clone() {
+                    self.last_summary = Some(self.compute_pack_summary(&manifest, &ctx, false).await);
+                }
+
+                self.emit(WorkerEvent::Done {
+                    downloaded: report.downloaded.len(),
+                    deleted: report.deleted.len(),
+                    preserved: report.preserved.len(),
+                    unchanged: report.unchanged.len(),
+                });
+            }
+            Err(err) => {
+                self.emit(WorkerEvent::Error(format!(
+                    "Error sincronizando archivos: {err}"
+                )));
+            }
+        }
+    }
+}
+
+async fn run_worker(
+    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    egui_ctx: egui::Context,
+    paths: Option<AppPaths>,
+    initial_manifest_url: Option<String>,
+) {
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = event_tx.send(WorkerEvent::Error(format!(
+                "No se pudo inicializar el cliente HTTP: {err}"
+            )));
+            egui_ctx.request_repaint();
+            return;
+        }
+    };
+
+    let mut state = WorkerState {
+        client,
+        paths,
+        manifest_url: initial_manifest_url,
+        cached_manifest: None,
+        available_update: None,
+        last_check: None,
+        last_summary: None,
+        event_tx,
+        egui_ctx,
+    };
+
+    // Non-blocking startup self-update check (never blocks or fails startup if offline/unpublished)
+    state.check_self_update_silently().await;
+
+    let mut poll_ticker = interval(Duration::from_secs(MANIFEST_POLL_INTERVAL_SECS));
+    poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Consume the immediate first tick; startup already triggers an initial CheckRemote.
+    poll_ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                match cmd {
+                    UiCommand::CheckRemote {
+                        target_dir,
+                        mode_override,
+                        enabled_categories,
+                    } => {
+                        state
+                            .handle_check_remote(target_dir, mode_override, enabled_categories)
+                            .await;
+                        state.check_self_update_silently().await;
+                    }
+                    UiCommand::Sync {
+                        path,
+                        mode,
+                        enabled_categories,
+                        repair,
+                    } => {
+                        state
+                            .handle_sync(path, mode, enabled_categories, repair)
+                            .await;
+                    }
+                    UiCommand::ApplySelfUpdate => {
+                        state.handle_apply_self_update().await;
+                    }
+                }
+            }
+            _ = poll_ticker.tick() => {
+                state.handle_background_poll().await;
+                state.check_self_update_silently().await;
+            }
+        }
+    }
+}

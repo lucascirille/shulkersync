@@ -1,0 +1,292 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::manifest::FileCategory;
+
+pub const APP_NAME: &str = "ShulkerSync";
+pub const APP_ORGANIZATION: &str = "shulkersync";
+pub const LOCKFILE_NAME: &str = ".shulkersync.lock.json";
+pub const PREFERENCES_FILE_NAME: &str = "preferences.json";
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+/// URL por defecto del manifiesto del servidor (fácil de modificar aquí o vía `SHULKERSYNC_MANIFEST_URL` en build-time).
+pub const DEFAULT_MANIFEST_URL: &str = "https://losdolobu.duckdns.org/manifest.json";
+
+/// URL fija y confiable de `update.json` para auto-actualizaciones (nunca sobrescribible por `manifest.json`).
+pub const DEFAULT_UPDATE_URL: &str =
+    "https://github.com/lucascirille/shulkersync/releases/latest/download/update.json";
+
+/// Intervalo en segundos para comprobar automáticamente si el servidor publicó cambios en `manifest.json` (5 minutos).
+pub const MANIFEST_POLL_INTERVAL_SECS: u64 = 300;
+
+/// Optional fallback manifest URL used when `SHULKERSYNC_MANIFEST_URL` is not set at build time.
+/// Fork/white-label builds can set a default URL here or pass `SHULKERSYNC_MANIFEST_URL` at compile time.
+pub const FALLBACK_MANIFEST_URL: Option<&str> = Some(DEFAULT_MANIFEST_URL);
+
+/// Optional fallback self-update URL used when `SHULKERSYNC_UPDATE_URL` is not set at build time.
+/// For security, this value is never overridden by a remote server `manifest.json`.
+pub const FALLBACK_UPDATE_URL: Option<&str> = Some(DEFAULT_UPDATE_URL);
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("unable to determine platform application directories for ShulkerSync")]
+    ProjectDirsUnavailable,
+
+    #[error("I/O error accessing `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to parse or serialize JSON at `{path}`: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Resolves a compile-time URL override with fallback, ignoring blank strings.
+fn resolve_compile_time_url(env_value: Option<&'static str>, fallback: Option<&'static str>) -> Option<&'static str> {
+    env_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| fallback.map(str::trim).filter(|value| !value.is_empty()))
+}
+
+/// Returns the build-time configured server manifest URL, or the static fallback if present.
+#[must_use]
+pub fn default_manifest_url() -> Option<&'static str> {
+    resolve_compile_time_url(option_env!("SHULKERSYNC_MANIFEST_URL"), FALLBACK_MANIFEST_URL)
+}
+
+/// Returns the trusted build-time configured self-update URL, or the static fallback if present.
+#[must_use]
+pub fn update_url() -> Option<&'static str> {
+    resolve_compile_time_url(option_env!("SHULKERSYNC_UPDATE_URL"), FALLBACK_UPDATE_URL)
+}
+
+/// Standard OS directories used by ShulkerSync for configuration, cache, and persistent data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl AppPaths {
+    /// Resolves OS-appropriate directories using `ProjectDirs::from("", "shulkersync", "ShulkerSync")`.
+    pub fn resolve() -> Result<Self, ConfigError> {
+        let project_dirs = ProjectDirs::from("", APP_ORGANIZATION, APP_NAME)
+            .ok_or(ConfigError::ProjectDirsUnavailable)?;
+
+        Ok(Self {
+            config_dir: project_dirs.config_dir().to_path_buf(),
+            cache_dir: project_dirs.cache_dir().to_path_buf(),
+            data_dir: project_dirs.data_dir().to_path_buf(),
+        })
+    }
+
+    /// Creates an isolated `AppPaths` layout rooted at `base_dir` (useful for tests).
+    #[must_use]
+    pub fn from_base_dir(base_dir: impl Into<PathBuf>) -> Self {
+        let base = base_dir.into();
+        Self {
+            config_dir: base.join("config"),
+            cache_dir: base.join("cache"),
+            data_dir: base.join("data"),
+        }
+    }
+
+    #[must_use]
+    pub fn preferences_path(&self) -> PathBuf {
+        self.config_dir.join(PREFERENCES_FILE_NAME)
+    }
+
+    #[must_use]
+    pub fn jre_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("jre")
+    }
+
+    #[must_use]
+    pub fn update_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("updates")
+    }
+}
+
+/// Local user preferences persisted across ShulkerSync launches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPreferences {
+    #[serde(default)]
+    pub manifest_url_override: Option<String>,
+    #[serde(default)]
+    pub last_target_dir: Option<PathBuf>,
+    #[serde(default = "FileCategory::default_enabled_optional")]
+    pub enabled_categories: Vec<FileCategory>,
+}
+
+impl Default for UserPreferences {
+    fn default() -> Self {
+        Self {
+            manifest_url_override: None,
+            last_target_dir: None,
+            enabled_categories: FileCategory::default_enabled_optional(),
+        }
+    }
+}
+
+impl UserPreferences {
+    /// Returns the effective manifest URL, preferring a non-empty user override over the build default.
+    #[must_use]
+    pub fn effective_manifest_url(&self) -> Option<&str> {
+        if let Some(override_url) = self
+            .manifest_url_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(override_url);
+        }
+
+        default_manifest_url()
+    }
+}
+
+/// Loads user preferences from disk, returning [`UserPreferences::default`] if the file does not exist.
+pub fn load_preferences(path: &Path) -> Result<UserPreferences, ConfigError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(UserPreferences::default());
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    serde_json::from_str(&raw).map_err(|source| ConfigError::Json {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Atomically persists user preferences using a sibling `.tmp` file and rename.
+pub fn save_preferences(path: &Path, prefs: &UserPreferences) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let serialized = serde_json::to_vec_pretty(prefs).map_err(|source| ConfigError::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let tmp_path = temp_path_for(path);
+    {
+        let mut tmp_file = fs::File::create(&tmp_path).map_err(|source| ConfigError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        tmp_file
+            .write_all(&serialized)
+            .map_err(|source| ConfigError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        tmp_file.sync_all().map_err(|source| ConfigError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
+
+    fs::rename(&tmp_path, path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    Ok(())
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os_str = path.as_os_str().to_os_string();
+    os_str.push(".tmp");
+    PathBuf::from(os_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_compile_time_url_ignores_empty_and_whitespace() {
+        assert_eq!(resolve_compile_time_url(Some("   "), Some("https://fallback.test")), Some("https://fallback.test"));
+        assert_eq!(resolve_compile_time_url(Some("https://env.test/m.json"), Some("https://fallback.test")), Some("https://env.test/m.json"));
+        assert_eq!(resolve_compile_time_url(None, Some("  ")), None);
+        assert_eq!(resolve_compile_time_url(None, None), None);
+    }
+
+    #[test]
+    fn load_preferences_returns_defaults_when_missing() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let paths = AppPaths::from_base_dir(dir.path());
+        let prefs = load_preferences(&paths.preferences_path())?;
+
+        assert_eq!(prefs, UserPreferences::default());
+        assert_eq!(
+            prefs.enabled_categories,
+            vec![
+                FileCategory::ClientMod,
+                FileCategory::ClientVisuals,
+                FileCategory::ClientConfig,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn save_and_load_preferences_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let paths = AppPaths::from_base_dir(dir.path());
+        let pref_path = paths.preferences_path();
+
+        let original = UserPreferences {
+            manifest_url_override: Some("https://cdn.example.com/manifest.json".to_string()),
+            last_target_dir: Some(PathBuf::from("/tmp/minecraft-instance")),
+            enabled_categories: vec![FileCategory::ClientMod, FileCategory::ClientConfig],
+        };
+
+        save_preferences(&pref_path, &original)?;
+        assert!(pref_path.exists());
+        assert!(!temp_path_for(&pref_path).exists());
+
+        let loaded = load_preferences(&pref_path)?;
+        assert_eq!(loaded, original);
+        assert_eq!(
+            loaded.effective_manifest_url(),
+            Some("https://cdn.example.com/manifest.json")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn effective_manifest_url_ignores_blank_override() {
+        let prefs = UserPreferences {
+            manifest_url_override: Some("   ".to_string()),
+            ..UserPreferences::default()
+        };
+        assert_eq!(prefs.effective_manifest_url(), default_manifest_url());
+    }
+}

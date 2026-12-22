@@ -1,0 +1,349 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+pub const OPTIONS_TXT_FILE_NAME: &str = "options.txt";
+const RESOURCE_PACKS_PREFIX: &str = "resourcePacks:";
+
+#[derive(Debug, Error)]
+pub enum OptionsTxtError {
+    #[error("I/O error accessing `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid `resourcePacks` JSON array in `{path}`: {source}")]
+    InvalidResourcePacks {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionsTxtOutcome {
+    Created { added: Vec<String> },
+    Updated { added: Vec<String>, removed: Vec<String> },
+    Unchanged,
+}
+
+/// Converts a manifest relative path like `resourcepacks/FreshAnimations_v1.11.2_1.20+.zip`
+/// into the Minecraft `options.txt` pack ID `file/FreshAnimations_v1.11.2_1.20+.zip`.
+/// Returns `None` for paths outside `resourcepacks/` or nested subdirectories.
+#[must_use]
+pub fn resource_pack_id_from_path(rel_path: &str) -> Option<String> {
+    let normalized = rel_path.replace('\\', "/");
+    let file_name = normalized.strip_prefix("resourcepacks/")?;
+    if file_name.is_empty() || file_name.contains('/') {
+        return None;
+    }
+    Some(format!("file/{file_name}"))
+}
+
+/// Automatically enables synced resource packs (and removes previously-managed disabled ones)
+/// inside `<game_dir>/options.txt` without touching any other game option or user-owned pack:
+///
+/// - If `options.txt` does not exist and `enabled_paths` has at least one resource pack, creates
+///   a minimal `options.txt` containing `resourcePacks:["vanilla",...]` (Minecraft fills in all
+///   remaining defaults on first launch while keeping the packs enabled).
+/// - If `options.txt` exists, creates `options.txt.bak`, updates only the `resourcePacks:` line
+///   (appending newly enabled packs at the end for higher priority, removing disabled ShulkerSync
+///   packs), preserves line endings and all other settings, and writes atomically via `.tmp` + `rename`.
+/// - If the existing `resourcePacks:` value is invalid JSON, returns an error without modifying the file.
+pub fn sync_resource_packs_in_options_txt(
+    game_dir: &Path,
+    enabled_paths: &[String],
+    removed_paths: &[String],
+) -> Result<OptionsTxtOutcome, OptionsTxtError> {
+    let enabled_ids: Vec<String> = dedup_ordered(
+        enabled_paths
+            .iter()
+            .filter_map(|p| resource_pack_id_from_path(p)),
+    );
+    let enabled_set: HashSet<&str> = enabled_ids.iter().map(String::as_str).collect();
+    let removed_set: HashSet<String> = removed_paths
+        .iter()
+        .filter_map(|p| resource_pack_id_from_path(p))
+        .filter(|id| !enabled_set.contains(id.as_str()))
+        .collect();
+
+    if enabled_ids.is_empty() && removed_set.is_empty() {
+        return Ok(OptionsTxtOutcome::Unchanged);
+    }
+
+    let path = game_dir.join(OPTIONS_TXT_FILE_NAME);
+    if !path.exists() {
+        if enabled_ids.is_empty() {
+            return Ok(OptionsTxtOutcome::Unchanged);
+        }
+
+        let mut packs = Vec::with_capacity(enabled_ids.len() + 1);
+        packs.push("vanilla".to_string());
+        packs.extend(enabled_ids.iter().cloned());
+
+        let serialized_list =
+            serde_json::to_string(&packs).map_err(|source| OptionsTxtError::InvalidResourcePacks {
+                path: path.clone(),
+                source,
+            })?;
+        let content = format!("{RESOURCE_PACKS_PREFIX}{serialized_list}\n");
+
+        write_atomic(&path, content.as_bytes(), false)?;
+        return Ok(OptionsTxtOutcome::Created { added: enabled_ids });
+    }
+
+    let raw = fs::read_to_string(&path).map_err(|source| OptionsTxtError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = raw.ends_with('\n');
+
+    let mut lines: Vec<String> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if had_trailing_newline && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+
+    if let Some(line_idx) = lines
+        .iter()
+        .position(|line| line.starts_with(RESOURCE_PACKS_PREFIX))
+    {
+        let json_part = lines[line_idx][RESOURCE_PACKS_PREFIX.len()..].trim();
+        let mut packs: Vec<String> = serde_json::from_str(json_part).map_err(|source| {
+            OptionsTxtError::InvalidResourcePacks {
+                path: path.clone(),
+                source,
+            }
+        })?;
+
+        let original_packs = packs.clone();
+
+        packs.retain(|pack| {
+            if removed_set.contains(pack) {
+                removed.push(pack.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        for id in &enabled_ids {
+            if !packs.iter().any(|existing| existing == id) {
+                packs.push(id.clone());
+                added.push(id.clone());
+            }
+        }
+
+        if packs == original_packs {
+            return Ok(OptionsTxtOutcome::Unchanged);
+        }
+
+        let serialized_list =
+            serde_json::to_string(&packs).map_err(|source| OptionsTxtError::InvalidResourcePacks {
+                path: path.clone(),
+                source,
+            })?;
+        lines[line_idx] = format!("{RESOURCE_PACKS_PREFIX}{serialized_list}");
+    } else {
+        if enabled_ids.is_empty() {
+            return Ok(OptionsTxtOutcome::Unchanged);
+        }
+
+        let mut packs = Vec::with_capacity(enabled_ids.len() + 1);
+        packs.push("vanilla".to_string());
+        for id in &enabled_ids {
+            packs.push(id.clone());
+            added.push(id.clone());
+        }
+        let serialized_list =
+            serde_json::to_string(&packs).map_err(|source| OptionsTxtError::InvalidResourcePacks {
+                path: path.clone(),
+                source,
+            })?;
+        lines.push(format!("{RESOURCE_PACKS_PREFIX}{serialized_list}"));
+    }
+
+    let mut output = lines.join(line_ending);
+    if had_trailing_newline || !output.is_empty() {
+        output.push_str(line_ending);
+    }
+
+    write_atomic(&path, output.as_bytes(), true)?;
+    Ok(OptionsTxtOutcome::Updated { added, removed })
+}
+
+fn dedup_ordered(iter: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in iter {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn write_atomic(path: &Path, content: &[u8], backup_existing: bool) -> Result<(), OptionsTxtError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| OptionsTxtError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    if backup_existing && path.exists() {
+        let bak_path = append_extension(path, ".bak");
+        fs::copy(path, &bak_path).map_err(|source| OptionsTxtError::Io {
+            path: bak_path,
+            source,
+        })?;
+    }
+
+    let tmp_path = append_extension(path, ".tmp");
+    {
+        let mut file = fs::File::create(&tmp_path).map_err(|source| OptionsTxtError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.write_all(content)
+            .map_err(|source| OptionsTxtError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        file.sync_all().map_err(|source| OptionsTxtError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
+
+    fs::rename(&tmp_path, path).map_err(|source| OptionsTxtError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+fn append_extension(path: &Path, suffix: &str) -> PathBuf {
+    let mut os_str = path.as_os_str().to_os_string();
+    os_str.push(suffix);
+    PathBuf::from(os_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn maps_only_top_level_resourcepack_paths() {
+        assert_eq!(
+            resource_pack_id_from_path("resourcepacks/FreshAnimations_v1.11.2_1.20+.zip"),
+            Some("file/FreshAnimations_v1.11.2_1.20+.zip".to_string())
+        );
+        assert_eq!(resource_pack_id_from_path("mods/entity_model_features.jar"), None);
+        assert_eq!(resource_pack_id_from_path("shaderpacks/Complementary.zip"), None);
+        assert_eq!(resource_pack_id_from_path("resourcepacks/nested/pack.zip"), None);
+    }
+
+    #[test]
+    fn creates_minimal_options_txt_on_fresh_install_and_is_idempotent()
+    -> Result<(), OptionsTxtError> {
+        let dir = tempdir().expect("tempdir");
+        let enabled = vec![
+            "mods/entity_model_features.jar".to_string(),
+            "resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string(),
+        ];
+
+        let outcome = sync_resource_packs_in_options_txt(dir.path(), &enabled, &[])?;
+        assert_eq!(
+            outcome,
+            OptionsTxtOutcome::Created {
+                added: vec!["file/FreshAnimations_v1.11.2_1.20+.zip".to_string()]
+            }
+        );
+
+        let content = fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read");
+        assert_eq!(
+            content,
+            "resourcePacks:[\"vanilla\",\"file/FreshAnimations_v1.11.2_1.20+.zip\"]\n"
+        );
+
+        // Second sync is a no-op
+        assert_eq!(
+            sync_resource_packs_in_options_txt(dir.path(), &enabled, &[])?,
+            OptionsTxtOutcome::Unchanged
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn updates_existing_options_txt_preserving_other_settings_and_user_packs()
+    -> Result<(), OptionsTxtError> {
+        let dir = tempdir().expect("tempdir");
+        let original = "fov:1.0\r\nresourcePacks:[\"vanilla\",\"mod_resources\",\"file/MyCustomPack.zip\"]\r\nrenderDistance:12\r\n";
+        fs::write(dir.path().join(OPTIONS_TXT_FILE_NAME), original).expect("write");
+
+        let enabled = vec!["resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string()];
+        let outcome = sync_resource_packs_in_options_txt(dir.path(), &enabled, &[])?;
+        assert_eq!(
+            outcome,
+            OptionsTxtOutcome::Updated {
+                added: vec!["file/FreshAnimations_v1.11.2_1.20+.zip".to_string()],
+                removed: vec![],
+            }
+        );
+
+        // Backup matches original
+        assert_eq!(
+            fs::read_to_string(dir.path().join("options.txt.bak")).expect("bak"),
+            original
+        );
+
+        // Other lines and CRLF endings preserved; FreshAnimations appended at end
+        let updated = fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read");
+        assert_eq!(
+            updated,
+            "fov:1.0\r\nresourcePacks:[\"vanilla\",\"mod_resources\",\"file/MyCustomPack.zip\",\"file/FreshAnimations_v1.11.2_1.20+.zip\"]\r\nrenderDistance:12\r\n"
+        );
+
+        // Unchecking removes only FreshAnimations, preserving MyCustomPack
+        let removed_outcome = sync_resource_packs_in_options_txt(dir.path(), &[], &enabled)?;
+        assert_eq!(
+            removed_outcome,
+            OptionsTxtOutcome::Updated {
+                added: vec![],
+                removed: vec!["file/FreshAnimations_v1.11.2_1.20+.zip".to_string()],
+            }
+        );
+        let after_remove = fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read");
+        assert_eq!(after_remove, original);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_corrupt_resource_packs_line_without_modifying_file() {
+        let dir = tempdir().expect("tempdir");
+        let broken = "fov:0.5\nresourcePacks:[broken json\n";
+        fs::write(dir.path().join(OPTIONS_TXT_FILE_NAME), broken).expect("write");
+
+        let enabled = vec!["resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string()];
+        let err = sync_resource_packs_in_options_txt(dir.path(), &enabled, &[])
+            .expect_err("corrupt JSON must fail");
+        assert!(matches!(err, OptionsTxtError::InvalidResourcePacks { .. }));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read"),
+            broken
+        );
+    }
+}

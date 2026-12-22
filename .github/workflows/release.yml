@@ -1,0 +1,184 @@
+name: Release ShulkerSync
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        type: string
+      min_required_version:
+        description: "Minimum required version (optional; clients older than this are forced to update)"
+        required: false
+        default: ""
+        type: string
+      notes:
+        description: "Short release notes shown in ShulkerSync update banner"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SHULKERSYNC_MANIFEST_URL: "https://losdolobu.duckdns.org/manifest.json"
+  SHULKERSYNC_UPDATE_URL: "https://github.com/${{ github.repository }}/releases/latest/download/update.json"
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: shulkersync.exe
+            asset_name: shulkersync-windows-x86_64.exe
+            run_tests: true
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bin_name: shulkersync
+            asset_name: shulkersync-linux-x86_64
+            run_tests: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: shulkersync
+            asset_name: shulkersync-macos-aarch64
+            run_tests: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin_name: shulkersync
+            asset_name: shulkersync-macos-x86_64
+            run_tests: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux GUI build dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - name: Run unit tests
+        if: matrix.run_tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage release artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+          if [[ "${{ matrix.os }}" != "windows-latest" ]]; then
+            chmod +x "dist/${{ matrix.asset_name }}"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & update.json
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and update.json
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          MIN_REQUIRED: ${{ inputs.min_required_version || '' }}
+          RELEASE_NOTES: ${{ inputs.notes || '' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+
+          cd release-assets
+          sha256sum \
+            shulkersync-windows-x86_64.exe \
+            shulkersync-linux-x86_64 \
+            shulkersync-macos-aarch64 \
+            shulkersync-macos-x86_64 > SHA256SUMS.txt
+
+          WIN_SHA="$(sha256sum shulkersync-windows-x86_64.exe | awk '{print $1}')"
+          LIN_SHA="$(sha256sum shulkersync-linux-x86_64 | awk '{print $1}')"
+          MAC_ARM_SHA="$(sha256sum shulkersync-macos-aarch64 | awk '{print $1}')"
+          MAC_X64_SHA="$(sha256sum shulkersync-macos-x86_64 | awk '{print $1}')"
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg min_req "$MIN_REQUIRED" \
+            --arg notes "$RELEASE_NOTES" \
+            --arg win_url "${BASE_URL}/shulkersync-windows-x86_64.exe" \
+            --arg win_sha "$WIN_SHA" \
+            --arg lin_url "${BASE_URL}/shulkersync-linux-x86_64" \
+            --arg lin_sha "$LIN_SHA" \
+            --arg mac_arm_url "${BASE_URL}/shulkersync-macos-aarch64" \
+            --arg mac_arm_sha "$MAC_ARM_SHA" \
+            --arg mac_x64_url "${BASE_URL}/shulkersync-macos-x86_64" \
+            --arg mac_x64_sha "$MAC_X64_SHA" \
+            '{
+              schema_version: 1,
+              latest_version: $version,
+              notes: $notes,
+              downloads: {
+                windows: { url: $win_url, sha256: $win_sha },
+                linux: { url: $lin_url, sha256: $lin_sha },
+                macos_arm64: { url: $mac_arm_url, sha256: $mac_arm_sha },
+                macos_x64: { url: $mac_x64_url, sha256: $mac_x64_sha }
+              }
+            } + (if ($min_req | length) > 0 then { min_required_version: $min_req } else {} end)' \
+            > update.json
+
+          cat update.json
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ShulkerSync ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/shulkersync-windows-x86_64.exe
+            release-assets/shulkersync-linux-x86_64
+            release-assets/shulkersync-macos-aarch64
+            release-assets/shulkersync-macos-x86_64
+            release-assets/SHA256SUMS.txt
+            release-assets/update.json
