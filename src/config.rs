@@ -6,7 +6,8 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::manifest::FileCategory;
+use crate::launcher::LauncherMode;
+use crate::manifest::{FileCategory, OptionalSelection};
 
 pub const APP_NAME: &str = "ShulkerSync";
 pub const APP_ORGANIZATION: &str = "shulkersync";
@@ -127,8 +128,14 @@ pub struct UserPreferences {
     pub manifest_url_override: Option<String>,
     #[serde(default)]
     pub last_target_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_mode_override: Option<LauncherMode>,
     #[serde(default = "FileCategory::default_enabled_optional")]
     pub enabled_categories: Vec<FileCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_optional_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_optional_files: Vec<String>,
 }
 
 impl Default for UserPreferences {
@@ -136,7 +143,10 @@ impl Default for UserPreferences {
         Self {
             manifest_url_override: None,
             last_target_dir: None,
+            launcher_mode_override: None,
             enabled_categories: FileCategory::default_enabled_optional(),
+            disabled_optional_files: Vec::new(),
+            enabled_optional_files: Vec::new(),
         }
     }
 }
@@ -155,6 +165,16 @@ impl UserPreferences {
         }
 
         default_manifest_url()
+    }
+
+    /// Builds an [`OptionalSelection`] from the persisted category and per-file preferences.
+    #[must_use]
+    pub fn optional_selection(&self) -> OptionalSelection {
+        OptionalSelection {
+            enabled_categories: self.enabled_categories.clone(),
+            disabled_files: self.disabled_optional_files.clone(),
+            enabled_files: self.enabled_optional_files.clone(),
+        }
     }
 }
 
@@ -265,7 +285,10 @@ mod tests {
         let original = UserPreferences {
             manifest_url_override: Some("https://cdn.example.com/manifest.json".to_string()),
             last_target_dir: Some(PathBuf::from("/tmp/minecraft-instance")),
+            launcher_mode_override: Some(LauncherMode::Standard),
             enabled_categories: vec![FileCategory::ClientMod, FileCategory::ClientConfig],
+            disabled_optional_files: vec!["mods/xaeroworldmap.jar".to_string()],
+            enabled_optional_files: vec!["resourcepacks/FreshAnimations.zip".to_string()],
         };
 
         save_preferences(&pref_path, &original)?;

@@ -203,6 +203,32 @@ pub fn pill_badge(ui: &mut Ui, text: &str, accent: Color32) {
         });
 }
 
+/// Draws a crisp vector chevron (`>` when collapsed, `v` when expanded) without relying on Unicode glyphs.
+pub fn draw_chevron(ui: &mut Ui, expanded: bool, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let painter = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.8, color);
+
+    if expanded {
+        // Downward chevron (v)
+        let left = Pos2::new(c.x - 4.0, c.y - 2.0);
+        let tip = Pos2::new(c.x, c.y + 2.5);
+        let right = Pos2::new(c.x + 4.0, c.y - 2.0);
+        painter.line_segment([left, tip], stroke);
+        painter.line_segment([tip, right], stroke);
+    } else {
+        // Rightward chevron (>)
+        let top = Pos2::new(c.x - 2.0, c.y - 4.0);
+        let tip = Pos2::new(c.x + 2.5, c.y);
+        let bottom = Pos2::new(c.x - 2.0, c.y + 4.0);
+        painter.line_segment([top, tip], stroke);
+        painter.line_segment([tip, bottom], stroke);
+    }
+
+    response
+}
+
 /// Draws subtle, slow-drifting End/Shulker ambient particles behind the UI cards.
 pub fn draw_end_particles_background(ui: &Ui, rect: Rect) {
     let time = ui.ctx().input(|i| i.time) as f32;

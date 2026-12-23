@@ -90,6 +90,19 @@ pub struct ResolvedLauncherTarget {
     pub install_neoforge: bool,
 }
 
+/// An installed launcher candidate discovered on this machine, ranked by activity and existing sync state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedLauncher {
+    pub mode: LauncherMode,
+    pub path: PathBuf,
+    pub last_activity_secs: u64,
+    pub has_existing_sync: bool,
+}
+
+/// Minimum mtime difference (seconds) required to consider one launcher clearly more active than
+/// stale leftover marker files from another launcher in the same `.minecraft` directory.
+const STALE_LAUNCHER_DIFF_SECS: u64 = 60;
+
 /// Returns `true` if `path` is a Prism/MultiMC instance directory (`mmc-pack.json` or `instance.cfg`).
 #[must_use]
 pub fn is_prism_instance_dir(path: &Path) -> bool {
@@ -114,11 +127,13 @@ pub fn prism_parent_instance_dir(path: &Path) -> Option<PathBuf> {
     is_prism_instance_dir(parent).then(|| parent.to_path_buf())
 }
 
-/// Detects the launcher mode in strict priority order:
+/// Detects the launcher mode for a chosen directory:
 /// 1. `PrismInstance` (`mmc-pack.json`, `instance.cfg`, child `minecraft/` of a Prism instance, or Prism root)
-/// 2. `TLauncher` (`TlauncherProfiles.json` — strictly before `launcher_profiles.json`)
-/// 3. `Standard` (`launcher_profiles.json`)
-/// 4. `Generic` (any other directory)
+/// 2. `TLauncher` vs `Standard`:
+///    - If both TLauncher markers and `launcher_profiles.json` coexist in the same `.minecraft` folder,
+///      prefers `Standard` when Official Launcher activity is clearly more recent than leftover TLauncher files
+///      (`> 60s` newer); otherwise prefers `TLauncher` (matching strict priority order on ties).
+/// 3. `Generic` (any other directory)
 #[must_use]
 pub fn detect_launcher_mode(path: &Path) -> LauncherMode {
     if is_prism_instance_dir(path)
@@ -127,15 +142,174 @@ pub fn detect_launcher_mode(path: &Path) -> LauncherMode {
     {
         return LauncherMode::PrismInstance;
     }
-    if path.join(TLAUNCHER_PROFILES_FILE).is_file()
-        || path.join(TLAUNCHER_ADDITIONAL_FILE).is_file()
+
+    let tlauncher_activity = tlauncher_dir_activity_secs(path, None);
+    let standard_activity = standard_launcher_activity_secs(path);
+
+    match (tlauncher_activity, standard_activity) {
+        (Some(tl_mtime), Some(std_mtime)) => {
+            if std_mtime > tl_mtime.saturating_add(STALE_LAUNCHER_DIFF_SECS) {
+                LauncherMode::Standard
+            } else {
+                LauncherMode::TLauncher
+            }
+        }
+        (Some(_), None) => LauncherMode::TLauncher,
+        (None, Some(_)) => LauncherMode::Standard,
+        (None, None) => LauncherMode::Generic,
+    }
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn tlauncher_dir_activity_secs(mc_dir: &Path, props_path: Option<&Path>) -> Option<u64> {
+    let profiles = mc_dir.join(TLAUNCHER_PROFILES_FILE);
+    let additional = mc_dir.join(TLAUNCHER_ADDITIONAL_FILE);
+    let has_dir_markers = profiles.is_file() || additional.is_file();
+
+    let props_targets_dir = props_path
+        .filter(|p| p.is_file())
+        .and_then(|p| read_tlauncher_property(p, "minecraft.gamedir"))
+        .map(PathBuf::from)
+        .is_some_and(|configured| configured == mc_dir);
+
+    let has_props_backed_layout = props_targets_dir
+        && mc_dir.is_dir()
+        && (mc_dir.join("versions").is_dir() || mc_dir.join(STANDARD_PROFILES_FILE).is_file());
+
+    if !has_dir_markers && !has_props_backed_layout {
+        return None;
+    }
+
+    let mut latest = 0u64;
+    for candidate in [profiles, additional] {
+        if candidate.is_file() {
+            latest = latest.max(file_mtime_secs(&candidate));
+        }
+    }
+    if props_targets_dir
+        && let Some(props) = props_path
+        && props.is_file()
     {
-        return LauncherMode::TLauncher;
+        latest = latest.max(file_mtime_secs(props));
     }
-    if path.join(STANDARD_PROFILES_FILE).is_file() {
-        return LauncherMode::Standard;
+    Some(latest)
+}
+
+fn standard_launcher_activity_secs(mc_dir: &Path) -> Option<u64> {
+    let profiles = mc_dir.join(STANDARD_PROFILES_FILE);
+    if !profiles.is_file() {
+        return None;
     }
-    LauncherMode::Generic
+
+    let mut latest = file_mtime_secs(&profiles);
+    for extra in [
+        "launcher_settings.json",
+        "launcher_accounts.json",
+        "launcher_msa_credentials.bin",
+        "launcher_log.txt",
+    ] {
+        let p = mc_dir.join(extra);
+        if p.is_file() {
+            latest = latest.max(file_mtime_secs(&p));
+        }
+    }
+    Some(latest)
+}
+
+fn prism_root_activity_secs(prism_dir: &Path) -> Option<u64> {
+    let has_root_cfg = is_prism_root_dir(prism_dir);
+    let instances_dir = prism_dir.join("instances");
+    let mut has_valid_instance = false;
+    let mut latest = 0u64;
+
+    for marker in [
+        PRISM_ROOT_CFG_FILE,
+        MULTIMC_ROOT_CFG_FILE,
+        "accounts.json",
+        "metacache",
+    ] {
+        let p = prism_dir.join(marker);
+        if p.is_file() {
+            latest = latest.max(file_mtime_secs(&p));
+        }
+    }
+
+    if instances_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&instances_dir)
+    {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if child.is_dir() && is_prism_instance_dir(&child) {
+                has_valid_instance = true;
+                for file in [PRISM_INSTANCE_CFG_FILE, PRISM_PACK_FILE] {
+                    let p = child.join(file);
+                    if p.is_file() {
+                        latest = latest.max(file_mtime_secs(&p));
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_root_cfg && !has_valid_instance {
+        return None;
+    }
+
+    Some(latest)
+}
+
+fn has_existing_shulkersync_install(mode: LauncherMode, root_dir: &Path) -> bool {
+    match mode {
+        LauncherMode::Standard => has_lockfile_in_subdirs(&root_dir.join("instances"), false),
+        LauncherMode::PrismInstance => {
+            root_dir.join("minecraft").join(LOCKFILE_NAME).is_file()
+                || root_dir.join(".minecraft").join(LOCKFILE_NAME).is_file()
+                || has_lockfile_in_subdirs(&root_dir.join("instances"), true)
+        }
+        LauncherMode::TLauncher => {
+            root_dir.join(LOCKFILE_NAME).is_file()
+                || has_lockfile_in_subdirs(&root_dir.join("versions"), false)
+        }
+        LauncherMode::Generic => root_dir.join(LOCKFILE_NAME).is_file(),
+    }
+}
+
+fn has_lockfile_in_subdirs(parent: &Path, check_minecraft_child: bool) -> bool {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if !child.is_dir() {
+            continue;
+        }
+        if check_minecraft_child {
+            if child.join("minecraft").join(LOCKFILE_NAME).is_file()
+                || child.join(".minecraft").join(LOCKFILE_NAME).is_file()
+            {
+                return true;
+            }
+        } else if child.join(LOCKFILE_NAME).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn mode_tiebreak_rank(mode: LauncherMode) -> u8 {
+    match mode {
+        LauncherMode::TLauncher => 3,
+        LauncherMode::Standard => 2,
+        LauncherMode::PrismInstance => 1,
+        LauncherMode::Generic => 0,
+    }
 }
 
 /// Returns the default OS Minecraft directory:
@@ -372,25 +546,100 @@ pub fn select_tlauncher_version_in_properties(
     Ok(true)
 }
 
-/// Automatically detects the best installed launcher root directory on this machine.
+/// Discovers all valid installed Minecraft launchers on this machine, ranked by:
+/// 1. Existing ShulkerSync installation (`.shulkersync.lock.json`)
+/// 2. Most recent launcher activity (`mtime` of launcher metadata/profile files)
+/// 3. Deterministic tie-break (`TLauncher` > `Standard` > `PrismInstance`)
 ///
-/// Priority:
-/// 1. Custom `minecraft.gamedir` from `tlauncher-2.0.properties` if present on disk.
-/// 2. `.minecraft` if `TlauncherProfiles.json`, `TLauncherAdditional.json`, or `launcher_profiles.json` exists there.
-/// 3. Installed Prism Launcher / MultiMC root directory (`prismlauncher.cfg` / `multimc.cfg`).
-/// 4. Fallback to default `.minecraft` directory.
+/// Empty/abandoned leftover directories without valid launcher files are ignored.
+/// When Official Launcher and TLauncher coexist in the same `.minecraft` directory, BOTH are
+/// returned as distinct candidates so the user can resolve any ambiguity in one click.
+#[must_use]
+pub fn discover_installed_launchers() -> Vec<DetectedLauncher> {
+    let mc_dir = default_minecraft_dir();
+    let tlauncher_props = default_tlauncher_properties_path();
+    let prism_candidates = candidate_prism_root_dirs();
+
+    discover_installed_launchers_from(
+        mc_dir.as_deref(),
+        tlauncher_props.as_deref(),
+        &prism_candidates,
+    )
+}
+
+/// Testable variant of [`discover_installed_launchers`] accepting explicit candidate paths.
+#[must_use]
+pub fn discover_installed_launchers_from(
+    default_mc_dir: Option<&Path>,
+    tlauncher_props: Option<&Path>,
+    prism_candidates: &[PathBuf],
+) -> Vec<DetectedLauncher> {
+    let mut found: Vec<DetectedLauncher> = Vec::new();
+    let mut push_unique = |mode: LauncherMode, path: PathBuf, last_activity_secs: u64| {
+        if let Some(existing) = found.iter_mut().find(|c| c.mode == mode && c.path == path) {
+            existing.last_activity_secs = existing.last_activity_secs.max(last_activity_secs);
+            return;
+        }
+        let has_existing_sync = has_existing_shulkersync_install(mode, &path);
+        found.push(DetectedLauncher {
+            mode,
+            path,
+            last_activity_secs,
+            has_existing_sync,
+        });
+    };
+
+    // 1. Custom `minecraft.gamedir` from `tlauncher-2.0.properties` (only if valid on disk)
+    if let Some(props_path) = tlauncher_props.filter(|p| p.is_file())
+        && let Some(custom_dir) = read_tlauncher_property(props_path, "minecraft.gamedir")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        && let Some(activity) = tlauncher_dir_activity_secs(&custom_dir, Some(props_path))
+    {
+        push_unique(LauncherMode::TLauncher, custom_dir, activity);
+    }
+
+    // 2. Default `.minecraft` directory: inspect TLauncher and Official Launcher independently
+    if let Some(mc_dir) = default_mc_dir.filter(|p| p.is_dir()) {
+        if let Some(tl_activity) = tlauncher_dir_activity_secs(mc_dir, tlauncher_props) {
+            push_unique(LauncherMode::TLauncher, mc_dir.to_path_buf(), tl_activity);
+        }
+        if let Some(std_activity) = standard_launcher_activity_secs(mc_dir) {
+            push_unique(LauncherMode::Standard, mc_dir.to_path_buf(), std_activity);
+        }
+    }
+
+    // 3. Prism Launcher / MultiMC roots (ignoring empty leftover directories)
+    for prism_dir in prism_candidates {
+        if let Some(activity) = prism_root_activity_secs(prism_dir) {
+            push_unique(LauncherMode::PrismInstance, prism_dir.clone(), activity);
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.has_existing_sync
+            .cmp(&a.has_existing_sync)
+            .then_with(|| b.last_activity_secs.cmp(&a.last_activity_secs))
+            .then_with(|| mode_tiebreak_rank(b.mode).cmp(&mode_tiebreak_rank(a.mode)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    found
+}
+
+/// Automatically detects the best installed launcher candidate on this machine.
+#[must_use]
+pub fn detect_default_launcher() -> Option<DetectedLauncher> {
+    discover_installed_launchers().into_iter().next()
+}
+
+/// Automatically detects the best installed launcher root directory on this machine,
+/// falling back to the OS default `.minecraft` path when no launcher is installed yet.
 #[must_use]
 pub fn detect_default_launcher_dir() -> Option<PathBuf> {
-    let tlauncher_mc_dir = default_tlauncher_properties_path()
-        .as_deref()
-        .and_then(|p| read_tlauncher_property(p, "minecraft.gamedir"))
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-
-    detect_default_launcher_dir_from(
-        tlauncher_mc_dir.or_else(default_minecraft_dir),
-        &candidate_prism_root_dirs(),
-    )
+    detect_default_launcher()
+        .map(|launcher| launcher.path)
+        .or_else(default_minecraft_dir)
 }
 
 /// Testable variant of [`detect_default_launcher_dir`] accepting explicit candidate paths.
@@ -399,22 +648,11 @@ pub fn detect_default_launcher_dir_from(
     mc_dir: Option<PathBuf>,
     prism_candidates: &[PathBuf],
 ) -> Option<PathBuf> {
-    if let Some(mc) = &mc_dir
-        && matches!(
-            detect_launcher_mode(mc),
-            LauncherMode::TLauncher | LauncherMode::Standard
-        )
-    {
-        return Some(mc.clone());
-    }
-
-    for prism_dir in prism_candidates {
-        if is_prism_root_dir(prism_dir) || prism_dir.join("instances").is_dir() {
-            return Some(prism_dir.clone());
-        }
-    }
-
-    mc_dir
+    discover_installed_launchers_from(mc_dir.as_deref(), None, prism_candidates)
+        .into_iter()
+        .next()
+        .map(|launcher| launcher.path)
+        .or(mc_dir)
 }
 
 /// Returns the NeoForge profile/version ID (`neoforge-<version>`).
@@ -1311,6 +1549,72 @@ mod tests {
         let forced = resolve_launcher_target(dir.path(), Some(LauncherMode::Generic), &manifest);
         assert_eq!(forced.mode, LauncherMode::Generic);
         assert_eq!(forced.game_dir, dir.path());
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_launcher_discovery_prefers_recently_active_and_ignores_empty_leftovers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mc_dir = tempdir()?;
+        let prism_root = tempdir()?;
+        let empty_leftover_prism = tempdir()?;
+
+        // Empty leftover Prism folder with empty `instances/` must be ignored
+        fs::create_dir_all(empty_leftover_prism.path().join("instances"))?;
+
+        let old_time = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mid_time = UNIX_EPOCH + std::time::Duration::from_secs(1_730_000_000);
+        let recent_time = UNIX_EPOCH + std::time::Duration::from_secs(1_760_000_000);
+
+        // Stale TLauncher leftover inside .minecraft + newer Official Launcher
+        let tl_file = mc_dir.path().join(TLAUNCHER_PROFILES_FILE);
+        fs::write(&tl_file, "{}")?;
+        fs::File::options().write(true).open(&tl_file)?.set_modified(old_time)?;
+
+        let std_file = mc_dir.path().join(STANDARD_PROFILES_FILE);
+        fs::write(&std_file, r#"{"profiles":{}}"#)?;
+        fs::File::options().write(true).open(&std_file)?.set_modified(mid_time)?;
+
+        // Because Official Launcher is much newer than stale TLauncher file, detect_launcher_mode picks Standard
+        assert_eq!(detect_launcher_mode(mc_dir.path()), LauncherMode::Standard);
+
+        // Even more recently used Prism Launcher
+        let prism_cfg = prism_root.path().join(PRISM_ROOT_CFG_FILE);
+        fs::write(&prism_cfg, "[General]\n")?;
+        fs::File::options().write(true).open(&prism_cfg)?.set_modified(recent_time)?;
+
+        let discovered = discover_installed_launchers_from(
+            Some(mc_dir.path()),
+            None,
+            &[
+                empty_leftover_prism.path().to_path_buf(),
+                prism_root.path().to_path_buf(),
+            ],
+        );
+
+        // Empty leftover Prism dir ignored; 3 real candidates discovered in recency order:
+        // Prism (recent) > Standard (mid) > TLauncher (old)
+        assert_eq!(discovered.len(), 3);
+        assert_eq!(discovered[0].mode, LauncherMode::PrismInstance);
+        assert_eq!(discovered[0].path, prism_root.path());
+        assert_eq!(discovered[1].mode, LauncherMode::Standard);
+        assert_eq!(discovered[1].path, mc_dir.path());
+        assert_eq!(discovered[2].mode, LauncherMode::TLauncher);
+        assert_eq!(discovered[2].path, mc_dir.path());
+
+        // If Standard already has a ShulkerSync lockfile, it takes top priority over a newer Prism install
+        let existing_inst = mc_dir.path().join("instances/survival");
+        fs::create_dir_all(&existing_inst)?;
+        fs::write(existing_inst.join(LOCKFILE_NAME), "{}")?;
+
+        let discovered_with_lock = discover_installed_launchers_from(
+            Some(mc_dir.path()),
+            None,
+            &[prism_root.path().to_path_buf()],
+        );
+        assert_eq!(discovered_with_lock[0].mode, LauncherMode::Standard);
+        assert!(discovered_with_lock[0].has_existing_sync);
 
         Ok(())
     }

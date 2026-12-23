@@ -147,6 +147,409 @@ pub struct ManifestFile {
     pub side: FileSide,
     #[serde(default)]
     pub category: FileCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl ManifestFile {
+    /// Returns a human-friendly display name: uses `name` from the manifest if present,
+    /// otherwise checks known common client mods/packs, and finally derives a clean title from `path`.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        if let Some(custom) = self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return custom.to_string();
+        }
+        if let Some((known_name, _)) = known_optional_metadata(&self.path) {
+            return known_name.to_string();
+        }
+        prettify_filename(&self.path)
+    }
+
+    /// Returns a short, user-friendly description of what this item does:
+    /// 1. Explicit `description` from `manifest.json` if provided.
+    /// 2. Built-in short description for common Minecraft client mods/visual packs.
+    /// 3. Clean category/file-type fallback so future unknown items always show a concise explanation.
+    #[must_use]
+    pub fn display_description(&self) -> String {
+        if let Some(custom) = self
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_string();
+        }
+        if let Some((_, known_desc)) = known_optional_metadata(&self.path) {
+            return known_desc.to_string();
+        }
+        default_item_description(&self.path, self.category).to_string()
+    }
+
+    /// Returns a short UI tag describing what kind of asset this file is.
+    #[must_use]
+    pub fn file_kind_label(&self) -> &'static str {
+        if self.path.starts_with("mods/") {
+            "Mod"
+        } else if self.path.starts_with("resourcepacks/") {
+            "Resourcepack"
+        } else if self.path.starts_with("shaderpacks/") {
+            "Shader"
+        } else if self.path.starts_with("config/") {
+            "Config"
+        } else {
+            "Archivo"
+        }
+    }
+}
+
+fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str)> {
+    let file_name = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    let compact: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+
+    const CATALOG: &[(&str, &str, &str)] = &[
+        (
+            "sodium",
+            "Sodium",
+            "Optimiza el motor gráfico de Minecraft y aumenta notablemente los FPS.",
+        ),
+        (
+            "xaerominimap",
+            "Xaero's Minimap",
+            "Agrega un minimapa en pantalla con puntos de referencia (waypoints).",
+        ),
+        (
+            "xaerosminimap",
+            "Xaero's Minimap",
+            "Agrega un minimapa en pantalla con puntos de referencia (waypoints).",
+        ),
+        (
+            "xaeroworldmap",
+            "Xaero's World Map",
+            "Mapa completo del mundo explorado con zoom y marcadores.",
+        ),
+        (
+            "xaerosworldmap",
+            "Xaero's World Map",
+            "Mapa completo del mundo explorado con zoom y marcadores.",
+        ),
+        (
+            "entitymodelfeatures",
+            "Entity Model Features (EMF)",
+            "Habilita modelos animados personalizados de mobs (necesario para Fresh Animations).",
+        ),
+        (
+            "entitytexturefeatures",
+            "Entity Texture Features (ETF)",
+            "Agrega texturas emisivas, aleatorias y parpadeo a mobs (necesario para Fresh Animations).",
+        ),
+        (
+            "freshanimations",
+            "Fresh Animations",
+            "Paquete de recursos que añade animaciones fluidas y expresivas a los mobs.",
+        ),
+        (
+            "iris",
+            "Iris Shaders",
+            "Permite cargar shaders modernos con alto rendimiento junto a Sodium.",
+        ),
+        (
+            "oculus",
+            "Oculus Shaders",
+            "Permite cargar shaders modernos con alto rendimiento.",
+        ),
+        (
+            "immediatelyfast",
+            "ImmediatelyFast",
+            "Acelera el renderizado de entidades, carteles, cofres e interfaz.",
+        ),
+        (
+            "soundphysics",
+            "Sound Physics Remastered",
+            "Agrega reverberación y acústica realista en cuevas y espacios cerrados.",
+        ),
+        (
+            "ambientsounds",
+            "AmbientSounds",
+            "Añade sonidos ambientales inmersivos según el bioma y el clima.",
+        ),
+        (
+            "zoomify",
+            "Zoomify",
+            "Agrega una tecla de zoom suave para ver a distancia.",
+        ),
+        (
+            "appleskin",
+            "AppleSkin",
+            "Muestra saturación y valores de comida directamente en la barra de hambre.",
+        ),
+        (
+            "jade",
+            "Jade",
+            "Muestra información útil del bloque o mob al que estás apuntando.",
+        ),
+        (
+            "jei",
+            "Just Enough Items (JEI)",
+            "Visor de recetas e ítems dentro del inventario.",
+        ),
+    ];
+
+    for &(needle, name, desc) in CATALOG {
+        if compact.starts_with(needle) {
+            return Some((name, desc));
+        }
+    }
+    None
+}
+
+fn default_item_description(rel_path: &str, category: FileCategory) -> &'static str {
+    if rel_path.starts_with("resourcepacks/") {
+        return "Paquete de recursos visuales recomendado por el servidor.";
+    }
+    if rel_path.starts_with("shaderpacks/") {
+        return "Paquete de shaders opcional para iluminación y efectos visuales.";
+    }
+    if rel_path.starts_with("config/") {
+        return "Archivo de configuración recomendado para el cliente.";
+    }
+    match category {
+        FileCategory::ClientMod => "Mod opcional del cliente recomendado por el servidor.",
+        FileCategory::ClientVisuals => {
+            "Mejora visual opcional para gráficos, texturas o animaciones."
+        }
+        FileCategory::ClientConfig => "Configuración opcional recomendada para el cliente.",
+        FileCategory::Required => "Archivo obligatorio requerido por el servidor.",
+    }
+}
+
+/// Granular user selection for optional manifest categories and individual optional files.
+///
+/// Backwards-compatible with category-only preferences:
+/// - `enabled_categories` defines the default state for each optional category.
+/// - `disabled_files` records explicit per-file opt-outs when a category is enabled.
+/// - `enabled_files` records explicit per-file opt-ins when a category is disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalSelection {
+    #[serde(default = "FileCategory::default_enabled_optional")]
+    pub enabled_categories: Vec<FileCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_files: Vec<String>,
+}
+
+impl Default for OptionalSelection {
+    fn default() -> Self {
+        Self {
+            enabled_categories: FileCategory::default_enabled_optional(),
+            disabled_files: Vec::new(),
+            enabled_files: Vec::new(),
+        }
+    }
+}
+
+impl OptionalSelection {
+    #[must_use]
+    pub fn from_categories(enabled_categories: Vec<FileCategory>) -> Self {
+        Self {
+            enabled_categories,
+            disabled_files: Vec::new(),
+            enabled_files: Vec::new(),
+        }
+    }
+
+    /// Returns whether a file with `(file_path, category)` should be synchronized.
+    #[must_use]
+    pub fn is_file_enabled(&self, file_path: &str, category: FileCategory) -> bool {
+        if !category.is_optional() {
+            return true;
+        }
+        if self.enabled_files.iter().any(|p| p == file_path) {
+            return true;
+        }
+        if self.disabled_files.iter().any(|p| p == file_path) {
+            return false;
+        }
+        self.enabled_categories.contains(&category)
+    }
+
+    /// Counts `(selected, total)` items in `category` given all manifest paths belonging to it.
+    #[must_use]
+    pub fn category_counts(&self, category: FileCategory, category_paths: &[&str]) -> (usize, usize) {
+        let selected = category_paths
+            .iter()
+            .filter(|path| self.is_file_enabled(path, category))
+            .count();
+        (selected, category_paths.len())
+    }
+
+    /// Selects or deselects every item in `category`, clearing per-file overrides for that category.
+    pub fn set_category_all(
+        &mut self,
+        category: FileCategory,
+        enabled: bool,
+        category_paths: &[&str],
+    ) {
+        if enabled {
+            if !self.enabled_categories.contains(&category) {
+                self.enabled_categories.push(category);
+            }
+        } else {
+            self.enabled_categories.retain(|c| *c != category);
+        }
+
+        self.disabled_files
+            .retain(|p| !category_paths.contains(&p.as_str()));
+        self.enabled_files
+            .retain(|p| !category_paths.contains(&p.as_str()));
+    }
+
+    /// Toggles a single optional file inside `category` and normalizes full/empty selections back
+    /// to clean category-level defaults.
+    pub fn set_file_enabled(
+        &mut self,
+        category: FileCategory,
+        file_path: &str,
+        enabled: bool,
+        category_paths: &[&str],
+    ) {
+        if !category.is_optional() {
+            return;
+        }
+
+        let category_default = self.enabled_categories.contains(&category);
+        self.disabled_files.retain(|p| p != file_path);
+        self.enabled_files.retain(|p| p != file_path);
+
+        if enabled != category_default {
+            if enabled {
+                self.enabled_files.push(file_path.to_string());
+            } else {
+                self.disabled_files.push(file_path.to_string());
+            }
+        }
+
+        if !category_paths.is_empty() {
+            let (selected, total) = self.category_counts(category, category_paths);
+            if selected == total {
+                self.set_category_all(category, true, category_paths);
+            } else if selected == 0 {
+                self.set_category_all(category, false, category_paths);
+            }
+        }
+    }
+}
+
+/// Derives a readable mod/pack name from a manifest relative path when no explicit `name` is set.
+#[must_use]
+pub fn prettify_filename(rel_path: &str) -> String {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = file_name
+        .strip_suffix(".jar")
+        .or_else(|| file_name.strip_suffix(".zip"))
+        .or_else(|| file_name.strip_suffix(".toml"))
+        .or_else(|| file_name.strip_suffix(".json"))
+        .or_else(|| file_name.strip_suffix(".yml"))
+        .or_else(|| file_name.strip_suffix(".yaml"))
+        .unwrap_or(file_name);
+
+    // Strip `+mc...` metadata first, then split on `-` / `_` and stop at loader or version tokens.
+    let before_plus = stem.split('+').next().unwrap_or(stem);
+    let mut name_tokens: Vec<String> = Vec::new();
+
+    for raw_token in before_plus.split(['-', '_']).filter(|t| !t.is_empty()) {
+        let lower = raw_token.to_ascii_lowercase();
+        let is_loader = matches!(
+            lower.as_str(),
+            "neoforge" | "forge" | "fabric" | "quilt" | "standalone" | "all"
+        );
+        let is_version = is_version_like_token(&lower);
+
+        if !name_tokens.is_empty() && (is_loader || is_version) {
+            break;
+        }
+        if name_tokens.is_empty() && is_loader {
+            continue;
+        }
+
+        // Split CamelCase words like `FreshAnimations` -> `Fresh Animations`
+        for word in split_camel_case(raw_token) {
+            name_tokens.push(capitalize_word(&word));
+        }
+    }
+
+    if name_tokens.is_empty() {
+        stem.to_string()
+    } else {
+        name_tokens.join(" ")
+    }
+}
+
+fn is_version_like_token(lower: &str) -> bool {
+    if lower.starts_with("mc")
+        && lower
+            .get(2..)
+            .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    if lower.starts_with('v')
+        && lower
+            .get(1..)
+            .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    lower.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn split_camel_case(token: &str) -> Vec<String> {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if idx > 0
+            && ch.is_uppercase()
+            && (chars[idx - 1].is_lowercase()
+                || (chars[idx - 1].is_uppercase()
+                    && chars.get(idx + 1).is_some_and(|next| next.is_lowercase())))
+        {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn capitalize_word(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if word.chars().all(|c| !c.is_lowercase()) && word.len() <= 4 {
+        return word.to_string();
+    }
+    let mut out = String::with_capacity(word.len());
+    for up in first.to_uppercase() {
+        out.push(up);
+    }
+    out.push_str(chars.as_str());
+    out
 }
 
 /// Validated, client-safe manifest representation (with `side == "server"` entries stripped).
@@ -170,17 +573,31 @@ impl Manifest {
             .collect()
     }
 
+    /// Returns all manifest files belonging to a specific optional category.
+    #[must_use]
+    pub fn optional_files_in_category(&self, category: FileCategory) -> Vec<&ManifestFile> {
+        self.files
+            .iter()
+            .filter(|file| file.category == category)
+            .collect()
+    }
+
+    /// Resolves all target files for synchronization using granular category + per-file selection.
+    /// Always includes [`FileCategory::Required`].
+    #[must_use]
+    pub fn files_for_selection(&self, selection: &OptionalSelection) -> Vec<&ManifestFile> {
+        self.files
+            .iter()
+            .filter(|file| selection.is_file_enabled(&file.path, file.category))
+            .collect()
+    }
+
     /// Resolves all target files for synchronization: always includes [`FileCategory::Required`]
     /// plus any file belonging to one of `enabled_optional`.
     #[must_use]
     pub fn files_for_categories(&self, enabled_optional: &[FileCategory]) -> Vec<&ManifestFile> {
-        self.files
-            .iter()
-            .filter(|file| {
-                file.category == FileCategory::Required
-                    || enabled_optional.contains(&file.category)
-            })
-            .collect()
+        let selection = OptionalSelection::from_categories(enabled_optional.to_vec());
+        self.files_for_selection(&selection)
     }
 }
 
@@ -314,6 +731,11 @@ pub fn parse_and_validate_manifest(raw_json: &str) -> Result<Manifest, ManifestE
             size: file.size,
             side: file.side,
             category: file.category,
+            name: file.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+            description: file
+                .description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
         });
     }
 
@@ -764,6 +1186,90 @@ mod tests {
         let manifest = parse_and_validate_manifest(json)?;
         assert_eq!(manifest.minecraft.neoforge_version, None);
         Ok(())
+    }
+
+    #[test]
+    fn prettifies_mod_and_resourcepack_filenames() {
+        assert_eq!(
+            prettify_filename("mods/sodium-neoforge-0.8.15+mc1.21.1.jar"),
+            "Sodium"
+        );
+        assert_eq!(
+            prettify_filename("mods/entity_model_features-3.3.17-1.21-neoforge.jar"),
+            "Entity Model Features"
+        );
+        assert_eq!(
+            prettify_filename("resourcepacks/FreshAnimations_v1.11.2_1.20+.zip"),
+            "Fresh Animations"
+        );
+
+        let sample = ManifestFile {
+            path: "mods/xaerominimap-neoforge-1.21.1-26.6.0.jar".to_string(),
+            url: "https://example.com/x.jar".to_string(),
+            hash: sample_sha256('a'),
+            hash_format: HashFormat::Sha256,
+            size: 100,
+            side: FileSide::Client,
+            category: FileCategory::ClientMod,
+            name: None,
+            description: None,
+        };
+        assert_eq!(sample.display_name(), "Xaero's Minimap");
+        assert!(sample.display_description().contains("minimapa"));
+
+        // Explicit manifest metadata overrides built-in catalog
+        let custom = ManifestFile {
+            name: Some("Mi Mod Custom".to_string()),
+            description: Some("Descripción personalizada desde el servidor.".to_string()),
+            ..sample.clone()
+        };
+        assert_eq!(custom.display_name(), "Mi Mod Custom");
+        assert_eq!(
+            custom.display_description(),
+            "Descripción personalizada desde el servidor."
+        );
+
+        // Unknown future mod still gets a clean fallback description
+        let unknown = ManifestFile {
+            path: "mods/future_cool_mod-1.0.0.jar".to_string(),
+            name: None,
+            description: None,
+            ..sample
+        };
+        assert_eq!(unknown.display_name(), "Future Cool Mod");
+        assert!(!unknown.display_description().is_empty());
+    }
+
+    #[test]
+    fn optional_selection_handles_per_file_and_category_toggles() {
+        let paths = [
+            "mods/sodium.jar",
+            "mods/xaerominimap.jar",
+            "mods/xaeroworldmap.jar",
+        ];
+        let mut selection = OptionalSelection::default();
+        assert_eq!(selection.category_counts(FileCategory::ClientMod, &paths), (3, 3));
+
+        // Disable one item -> partial selection (2/3)
+        selection.set_file_enabled(FileCategory::ClientMod, "mods/xaeroworldmap.jar", false, &paths);
+        assert_eq!(selection.category_counts(FileCategory::ClientMod, &paths), (2, 3));
+        assert!(selection.is_file_enabled("mods/sodium.jar", FileCategory::ClientMod));
+        assert!(!selection.is_file_enabled("mods/xaeroworldmap.jar", FileCategory::ClientMod));
+
+        // Re-enabling the disabled item normalizes back to clean category-all (no overrides)
+        selection.set_file_enabled(FileCategory::ClientMod, "mods/xaeroworldmap.jar", true, &paths);
+        assert_eq!(selection.category_counts(FileCategory::ClientMod, &paths), (3, 3));
+        assert!(selection.disabled_files.is_empty());
+        assert!(selection.enabled_files.is_empty());
+
+        // Deselect all -> 0/3; then enable only 1 item -> 1/3 via enabled_files
+        selection.set_category_all(FileCategory::ClientMod, false, &paths);
+        assert_eq!(selection.category_counts(FileCategory::ClientMod, &paths), (0, 3));
+
+        selection.set_file_enabled(FileCategory::ClientMod, "mods/sodium.jar", true, &paths);
+        assert_eq!(selection.category_counts(FileCategory::ClientMod, &paths), (1, 3));
+        assert!(selection.is_file_enabled("mods/sodium.jar", FileCategory::ClientMod));
+        assert!(!selection.is_file_enabled("mods/xaerominimap.jar", FileCategory::ClientMod));
     }
 
     #[test]

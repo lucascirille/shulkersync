@@ -17,15 +17,20 @@ use shulkersync::launcher::{
     LauncherMode, check_tlauncher_untracked_mods_warning, prepare_launcher_target,
     resolve_launcher_target,
 };
-use shulkersync::manifest::{FileCategory, Manifest, build_http_client, fetch_manifest};
+use shulkersync::manifest::{Manifest, OptionalSelection, build_http_client, fetch_manifest};
 use shulkersync::neoforge::{
     NeoForgeInstallOutcome, NeoForgeInstallRequest, ensure_neoforge_installed,
     should_install_neoforge,
 };
 use shulkersync::options_txt::{OptionsTxtOutcome, sync_resource_packs_in_options_txt};
 use shulkersync::servers_dat::{ServersDatOutcome, ensure_server_in_servers_dat};
-use shulkersync::sync::{SyncOptions, SyncProgress, load_lockfile, plan_sync, sync_instance};
-use shulkersync::ui::{PackSummary, ShulkerSyncApp, UiCommand, UpdateInfo, WorkerEvent, theme};
+use shulkersync::sync::{
+    SyncOptions, SyncProgress, load_lockfile, plan_sync_with_selection,
+    sync_instance_with_selection,
+};
+use shulkersync::ui::{
+    OptionalFileItem, PackSummary, ShulkerSyncApp, UiCommand, UpdateInfo, WorkerEvent, theme,
+};
 use shulkersync::updater::{
     apply_self_update_and_relaunch, check_for_update, download_and_verify_update,
 };
@@ -93,7 +98,7 @@ fn main() -> anyhow::Result<()> {
 struct CheckContext {
     target_dir: Option<PathBuf>,
     mode_override: Option<LauncherMode>,
-    enabled_categories: Vec<FileCategory>,
+    selection: OptionalSelection,
 }
 
 struct WorkerState {
@@ -147,10 +152,10 @@ impl WorkerState {
             match load_lockfile(&resolved.game_dir).await {
                 Ok(prev_lock) => {
                     let has_install = prev_lock.is_some();
-                    match plan_sync(
+                    match plan_sync_with_selection(
                         &resolved.game_dir,
                         manifest,
-                        &ctx.enabled_categories,
+                        &ctx.selection,
                         prev_lock.as_ref(),
                         false,
                     )
@@ -180,6 +185,20 @@ impl WorkerState {
             (None, false)
         };
 
+        let optional_files = manifest
+            .files
+            .iter()
+            .filter(|file| file.category.is_optional())
+            .map(|file| OptionalFileItem {
+                path: file.path.clone(),
+                display_name: file.display_name(),
+                description: file.display_description(),
+                category: file.category,
+                kind_label: file.file_kind_label(),
+                size: file.size,
+            })
+            .collect();
+
         PackSummary {
             server_name: manifest.server.name.clone(),
             server_slug: manifest.server.slug.clone(),
@@ -187,6 +206,7 @@ impl WorkerState {
             neoforge_version: manifest.minecraft.neoforge_version.clone(),
             required_java: manifest.minecraft.required_java,
             available_optional_categories: manifest.available_optional_categories(),
+            optional_files,
             pending_changes,
             has_existing_install,
         }
@@ -196,12 +216,12 @@ impl WorkerState {
         &mut self,
         target_dir: Option<PathBuf>,
         mode_override: Option<LauncherMode>,
-        enabled_categories: Vec<FileCategory>,
+        selection: OptionalSelection,
     ) {
         let ctx = CheckContext {
             target_dir,
             mode_override,
-            enabled_categories,
+            selection,
         };
         self.last_check = Some(ctx.clone());
 
@@ -328,7 +348,7 @@ impl WorkerState {
         &mut self,
         path: PathBuf,
         mode: LauncherMode,
-        enabled_categories: Vec<FileCategory>,
+        selection: OptionalSelection,
         repair: bool,
     ) {
         let manifest = match self.cached_manifest.clone() {
@@ -345,7 +365,7 @@ impl WorkerState {
         self.last_check = Some(CheckContext {
             target_dir: Some(path.clone()),
             mode_override: Some(mode),
-            enabled_categories: enabled_categories.clone(),
+            selection: selection.clone(),
         });
 
         let resolved = resolve_launcher_target(&path, Some(mode), &manifest);
@@ -489,11 +509,11 @@ impl WorkerState {
 
         let prog_tx = self.event_tx.clone();
         let prog_ctx = self.egui_ctx.clone();
-        match sync_instance(
+        match sync_instance_with_selection(
             &self.client,
             &resolved.game_dir,
             &manifest,
-            &enabled_categories,
+            &selection,
             &sync_options,
             move |progress_event| {
                 match progress_event {
@@ -578,13 +598,15 @@ impl WorkerState {
                 }
 
                 let enabled_rp_paths: Vec<String> = manifest
-                    .files_for_categories(&enabled_categories)
+                    .files_for_selection(&selection)
                     .into_iter()
                     .map(|f| f.path.clone())
                     .collect();
                 let mut removed_rp_paths: Vec<String> = report.deleted.clone();
                 for file in &manifest.files {
-                    if file.category.is_optional() && !enabled_categories.contains(&file.category) {
+                    if file.category.is_optional()
+                        && !selection.is_file_enabled(&file.path, file.category)
+                    {
                         removed_rp_paths.push(file.path.clone());
                     }
                 }
@@ -690,21 +712,21 @@ async fn run_worker(
                     UiCommand::CheckRemote {
                         target_dir,
                         mode_override,
-                        enabled_categories,
+                        selection,
                     } => {
                         state
-                            .handle_check_remote(target_dir, mode_override, enabled_categories)
+                            .handle_check_remote(target_dir, mode_override, selection)
                             .await;
                         state.check_self_update_silently().await;
                     }
                     UiCommand::Sync {
                         path,
                         mode,
-                        enabled_categories,
+                        selection,
                         repair,
                     } => {
                         state
-                            .handle_sync(path, mode, enabled_categories, repair)
+                            .handle_sync(path, mode, selection, repair)
                             .await;
                     }
                     UiCommand::ApplySelfUpdate => {

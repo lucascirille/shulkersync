@@ -464,6 +464,8 @@ mod tests {
             minecraft_version: "1.21.1".to_string(),
             neoforge_version: neoforge_version.map(ToOwned::to_owned),
             enabled_categories: vec![],
+            disabled_optional_files: vec![],
+            enabled_optional_files: vec![],
             files: BTreeMap::new(),
         }
     }

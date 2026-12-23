@@ -1,20 +1,25 @@
 pub mod theme;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
-use egui::{CentralPanel, ComboBox, Frame, Margin, RichText, ScrollArea, TextEdit, Ui, Vec2};
+use egui::{
+    Button, CentralPanel, Color32, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea,
+    Stroke, TextEdit, Ui, Vec2,
+};
 use tokio::sync::mpsc;
 
 use crate::config::{APP_NAME, AppPaths, UserPreferences, save_preferences};
 use crate::launcher::{
-    LauncherMode, detect_default_launcher_dir, detect_launcher_mode, is_prism_root_dir,
+    DetectedLauncher, LauncherMode, default_minecraft_dir, detect_launcher_mode,
+    discover_installed_launchers, is_prism_root_dir,
 };
-use crate::manifest::FileCategory;
+use crate::manifest::{FileCategory, OptionalSelection};
 use crate::ui::theme::{
-    CHORUS_AMBER, DRAGON_ROSE, END_PEARL, END_VOID, ENDER_EMERALD, EmblemState, PURPUR_MIST,
-    SHULKER_VIOLET, SHULKER_VIOLET_HOVER, banner_frame, card_frame, draw_end_particles_background,
-    draw_shulker_emblem, pill_badge, primary_button, secondary_button, shulker_progress_bar,
+    CHORUS_AMBER, CONTROL_RADIUS, DRAGON_ROSE, END_PEARL, END_VOID, ENDER_EMERALD, EmblemState,
+    PURPUR_ELEVATED, PURPUR_MIST, SHULKER_SHELL, SHULKER_VIOLET, SHULKER_VIOLET_HOVER,
+    banner_frame, card_frame, draw_chevron, draw_end_particles_background, draw_shulker_emblem,
+    pill_badge, primary_button, secondary_button, shulker_progress_bar,
 };
 
 const MAX_LOG_LINES: usize = 500;
@@ -30,6 +35,17 @@ pub struct UpdateInfo {
     pub sha256: String,
 }
 
+/// Display metadata for a single optional file shown inside a recommended category dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionalFileItem {
+    pub path: String,
+    pub display_name: String,
+    pub description: String,
+    pub category: FileCategory,
+    pub kind_label: &'static str,
+    pub size: u64,
+}
+
 /// Summary of the remote server manifest sent from the async worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackSummary {
@@ -39,6 +55,7 @@ pub struct PackSummary {
     pub neoforge_version: Option<String>,
     pub required_java: u32,
     pub available_optional_categories: Vec<FileCategory>,
+    pub optional_files: Vec<OptionalFileItem>,
     pub pending_changes: Option<usize>,
     pub has_existing_install: bool,
 }
@@ -49,12 +66,12 @@ pub enum UiCommand {
     CheckRemote {
         target_dir: Option<PathBuf>,
         mode_override: Option<LauncherMode>,
-        enabled_categories: Vec<FileCategory>,
+        selection: OptionalSelection,
     },
     Sync {
         path: PathBuf,
         mode: LauncherMode,
-        enabled_categories: Vec<FileCategory>,
+        selection: OptionalSelection,
         repair: bool,
     },
     ApplySelfUpdate,
@@ -89,11 +106,13 @@ pub struct ShulkerSyncApp {
 
     manifest_url_override: Option<String>,
     has_manifest_url: bool,
+    detected_launchers: Vec<DetectedLauncher>,
     target_dir: Option<PathBuf>,
     target_dir_input: String,
     detected_mode: LauncherMode,
     mode_override: Option<LauncherMode>,
-    enabled_categories: Vec<FileCategory>,
+    optional_selection: OptionalSelection,
+    expanded_categories: HashSet<FileCategory>,
 
     pack_summary: Option<PackSummary>,
     update_available: Option<UpdateInfo>,
@@ -119,20 +138,63 @@ impl ShulkerSyncApp {
         paths: Option<AppPaths>,
         prefs: UserPreferences,
     ) -> Self {
+        let detected_launchers = discover_installed_launchers();
+        Self::new_with_detected_launchers(
+            cmd_tx,
+            event_rx,
+            tokio_handle,
+            paths,
+            prefs,
+            detected_launchers,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_detected_launchers(
+        cmd_tx: mpsc::UnboundedSender<UiCommand>,
+        event_rx: mpsc::UnboundedReceiver<WorkerEvent>,
+        tokio_handle: tokio::runtime::Handle,
+        paths: Option<AppPaths>,
+        prefs: UserPreferences,
+        detected_launchers: Vec<DetectedLauncher>,
+    ) -> Self {
         let effective_url = prefs
             .effective_manifest_url()
             .unwrap_or_default()
             .to_string();
         let has_manifest_url = !effective_url.trim().is_empty();
+        let optional_selection = prefs.optional_selection();
 
-        let target_dir = prefs.last_target_dir.or_else(detect_default_launcher_dir);
+        // Use saved target_dir only if it still exists on disk; otherwise auto-pick the top-ranked
+        // discovered launcher (ignoring deleted/stale directories).
+        let (target_dir, detected_mode, mode_override) = match prefs
+            .last_target_dir
+            .filter(|p| p.exists())
+        {
+            Some(saved_dir) => {
+                let detected = detect_launcher_mode(&saved_dir);
+                let saved_override = prefs.launcher_mode_override.filter(|m| *m != detected);
+                (Some(saved_dir), detected, saved_override)
+            }
+            None => {
+                if let Some(best) = detected_launchers.first() {
+                    let detected = detect_launcher_mode(&best.path);
+                    let override_mode = (best.mode != detected).then_some(best.mode);
+                    (Some(best.path.clone()), detected, override_mode)
+                } else {
+                    let fallback = default_minecraft_dir();
+                    let detected = fallback
+                        .as_deref()
+                        .map_or(LauncherMode::Generic, detect_launcher_mode);
+                    (fallback, detected, None)
+                }
+            }
+        };
+
         let target_dir_input = target_dir
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let detected_mode = target_dir
-            .as_deref()
-            .map_or(LauncherMode::Generic, detect_launcher_mode);
 
         let (folder_tx, folder_rx) = mpsc::unbounded_channel();
 
@@ -151,11 +213,13 @@ impl ShulkerSyncApp {
             paths,
             manifest_url_override: prefs.manifest_url_override,
             has_manifest_url,
+            detected_launchers,
             target_dir,
             target_dir_input,
             detected_mode,
-            mode_override: None,
-            enabled_categories: prefs.enabled_categories,
+            mode_override,
+            optional_selection,
+            expanded_categories: HashSet::new(),
             pack_summary: None,
             update_available: None,
             status_text: initial_status,
@@ -304,7 +368,10 @@ impl ShulkerSyncApp {
         let prefs = UserPreferences {
             manifest_url_override: self.manifest_url_override.clone(),
             last_target_dir: self.target_dir.clone(),
-            enabled_categories: self.enabled_categories.clone(),
+            launcher_mode_override: self.mode_override,
+            enabled_categories: self.optional_selection.enabled_categories.clone(),
+            disabled_optional_files: self.optional_selection.disabled_files.clone(),
+            enabled_optional_files: self.optional_selection.enabled_files.clone(),
         };
         if let Err(err) = save_preferences(&paths.preferences_path(), &prefs) {
             self.push_log(format!("[WARN] No se pudieron guardar preferencias: {err}"));
@@ -313,8 +380,21 @@ impl ShulkerSyncApp {
 
     pub fn set_target_dir(&mut self, path: PathBuf) {
         self.detected_mode = detect_launcher_mode(&path);
+        self.mode_override = None;
         self.target_dir_input = path.display().to_string();
         self.target_dir = Some(path);
+        self.warnings.clear();
+        self.persist_preferences();
+        if self.has_manifest_url {
+            self.request_remote_check();
+        }
+    }
+
+    pub fn select_detected_launcher(&mut self, candidate: &DetectedLauncher) {
+        self.detected_mode = detect_launcher_mode(&candidate.path);
+        self.mode_override = (candidate.mode != self.detected_mode).then_some(candidate.mode);
+        self.target_dir_input = candidate.path.display().to_string();
+        self.target_dir = Some(candidate.path.clone());
         self.warnings.clear();
         self.persist_preferences();
         if self.has_manifest_url {
@@ -333,7 +413,7 @@ impl ShulkerSyncApp {
         let _ = self.cmd_tx.send(UiCommand::CheckRemote {
             target_dir: self.target_dir.clone(),
             mode_override: self.mode_override,
-            enabled_categories: self.enabled_categories.clone(),
+            selection: self.optional_selection.clone(),
         });
     }
 
@@ -360,7 +440,7 @@ impl ShulkerSyncApp {
         let _ = self.cmd_tx.send(UiCommand::Sync {
             path,
             mode: self.effective_mode(),
-            enabled_categories: self.enabled_categories.clone(),
+            selection: self.optional_selection.clone(),
             repair,
         });
     }
@@ -522,6 +602,72 @@ impl ShulkerSyncApp {
                 });
             });
 
+            if self.detected_launchers.len() > 1 {
+                let candidates = self.detected_launchers.clone();
+                let mut clicked_candidate: Option<DetectedLauncher> = None;
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Se detectaron varios launchers o carpetas previas. Confirmá cuál usás:",
+                    )
+                    .small()
+                    .color(CHORUS_AMBER),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for candidate in &candidates {
+                        let is_selected = self.effective_mode() == candidate.mode
+                            && self.target_dir.as_deref() == Some(candidate.path.as_path());
+
+                        let duplicate_mode = candidates
+                            .iter()
+                            .filter(|c| c.mode == candidate.mode)
+                            .count()
+                            > 1;
+                        let chip_text = if duplicate_mode {
+                            let tail = candidate
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("carpeta");
+                            format!("{} ({tail})", candidate.mode.label())
+                        } else {
+                            candidate.mode.label().to_string()
+                        };
+
+                        let fill = if is_selected {
+                            Color32::from_rgba_unmultiplied(0x9B, 0x6B, 0xFF, 0x45)
+                        } else {
+                            PURPUR_ELEVATED
+                        };
+                        let stroke = if is_selected {
+                            Stroke::new(1.2, SHULKER_VIOLET)
+                        } else {
+                            Stroke::new(1.0, SHULKER_SHELL)
+                        };
+                        let label_color = if is_selected { END_PEARL } else { PURPUR_MIST };
+
+                        let resp = ui
+                            .add_enabled(
+                                !self.is_busy,
+                                Button::new(RichText::new(chip_text).small().color(label_color))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(CONTROL_RADIUS)),
+                            )
+                            .on_hover_text(candidate.path.display().to_string());
+
+                        if resp.clicked() && !is_selected {
+                            clicked_candidate = Some(candidate.clone());
+                        }
+                    }
+                });
+
+                if let Some(chosen) = clicked_candidate {
+                    self.select_detected_launcher(&chosen);
+                }
+            }
+
             ui.add_space(6.0);
 
             ui.allocate_ui_with_layout(
@@ -583,6 +729,7 @@ impl ShulkerSyncApp {
                         .clicked()
                 {
                     self.mode_override = None;
+                    self.persist_preferences();
                     if self.has_manifest_url {
                         self.request_remote_check();
                     }
@@ -595,6 +742,7 @@ impl ShulkerSyncApp {
                 } else {
                     Some(selected_mode)
                 };
+                self.persist_preferences();
                 if self.has_manifest_url {
                     self.request_remote_check();
                 }
@@ -630,12 +778,10 @@ impl ShulkerSyncApp {
     }
 
     fn render_recommended_card(&mut self, ui: &mut Ui) {
-        let Some(available) = self
-            .pack_summary
-            .as_ref()
-            .map(|s| s.available_optional_categories.clone())
-            .filter(|cats| !cats.is_empty())
-        else {
+        let Some((available, all_optional_files)) = self.pack_summary.as_ref().and_then(|s| {
+            (!s.available_optional_categories.is_empty())
+                .then(|| (s.available_optional_categories.clone(), s.optional_files.clone()))
+        }) else {
             return;
         };
 
@@ -650,7 +796,7 @@ impl ShulkerSyncApp {
             ui.label(
                 RichText::new(
                     "Los archivos obligatorios del servidor se sincronizan siempre. \
-                     Podés activar o desactivar extras opcionales:",
+                     Desplegá cada sección para elegir elementos individuales o activar todos:",
                 )
                 .small()
                 .color(PURPUR_MIST),
@@ -658,20 +804,232 @@ impl ShulkerSyncApp {
             ui.add_space(6.0);
 
             for category in available {
-                let mut is_enabled = self.enabled_categories.contains(&category);
+                let items: Vec<&OptionalFileItem> = all_optional_files
+                    .iter()
+                    .filter(|item| item.category == category)
+                    .collect();
+                let item_paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+
+                let (selected_count, total_count) = if item_paths.is_empty() {
+                    let on = usize::from(
+                        self.optional_selection
+                            .enabled_categories
+                            .contains(&category),
+                    );
+                    (on, 1)
+                } else {
+                    self.optional_selection
+                        .category_counts(category, &item_paths)
+                };
+
+                let is_all = total_count > 0 && selected_count == total_count;
+                let is_partial = selected_count > 0 && selected_count < total_count;
+                let is_expanded = self.expanded_categories.contains(&category);
                 let label = category_ui_label(category);
-                if ui
-                    .add_enabled(!self.is_busy, egui::Checkbox::new(&mut is_enabled, label))
-                    .changed()
-                {
-                    changed = true;
-                    if is_enabled {
-                        if !self.enabled_categories.contains(&category) {
-                            self.enabled_categories.push(category);
-                        }
-                    } else {
-                        self.enabled_categories.retain(|c| *c != category);
+
+                ui.horizontal(|ui| {
+                    let mut master_checked = is_all;
+                    let master_resp = ui.add_enabled(
+                        !self.is_busy,
+                        egui::Checkbox::without_text(&mut master_checked).indeterminate(is_partial),
+                    );
+                    if master_resp.clicked() {
+                        let target_enabled = !is_all;
+                        self.optional_selection.set_category_all(
+                            category,
+                            target_enabled,
+                            &item_paths,
+                        );
+                        changed = true;
                     }
+
+                    let mut toggle_expand = false;
+                    if !items.is_empty() {
+                        let chevron_color = if is_expanded {
+                            SHULKER_VIOLET_HOVER
+                        } else {
+                            PURPUR_MIST
+                        };
+                        if draw_chevron(ui, is_expanded, chevron_color).clicked() {
+                            toggle_expand = true;
+                        }
+                    }
+
+                    if ui
+                        .add(
+                            Button::new(RichText::new(label).strong().color(END_PEARL))
+                                .frame(false),
+                        )
+                        .clicked()
+                        && !items.is_empty()
+                    {
+                        toggle_expand = true;
+                    }
+
+                    if !items.is_empty() {
+                        let count_color = if is_all {
+                            ENDER_EMERALD
+                        } else if is_partial {
+                            SHULKER_VIOLET_HOVER
+                        } else {
+                            PURPUR_MIST
+                        };
+                        pill_badge(ui, &format!("{selected_count}/{total_count}"), count_color);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let toggle_label = if is_expanded { "Ocultar" } else { "Ver contenido" };
+                            if ui
+                                .small_button(RichText::new(toggle_label).color(PURPUR_MIST))
+                                .clicked()
+                            {
+                                toggle_expand = true;
+                            }
+                        });
+                    }
+
+                    if toggle_expand {
+                        if is_expanded {
+                            self.expanded_categories.remove(&category);
+                        } else {
+                            self.expanded_categories.insert(category);
+                        }
+                    }
+                });
+
+                if is_expanded && !items.is_empty() {
+                    ui.indent(format!("recommended_group_{category:?}"), |ui| {
+                        Frame::new()
+                            .fill(END_VOID)
+                            .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{selected_count} de {total_count} seleccionados"
+                                        ))
+                                        .small()
+                                        .color(PURPUR_MIST),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.is_busy && selected_count > 0,
+                                                    Button::new(
+                                                        RichText::new("Ninguno")
+                                                            .small()
+                                                            .color(PURPUR_MIST),
+                                                    )
+                                                    .fill(PURPUR_ELEVATED)
+                                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.optional_selection.set_category_all(
+                                                    category,
+                                                    false,
+                                                    &item_paths,
+                                                );
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.is_busy && !is_all,
+                                                    Button::new(
+                                                        RichText::new("Todos")
+                                                            .small()
+                                                            .color(END_PEARL),
+                                                    )
+                                                    .fill(PURPUR_ELEVATED)
+                                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.optional_selection.set_category_all(
+                                                    category,
+                                                    true,
+                                                    &item_paths,
+                                                );
+                                                changed = true;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+
+                                for (idx, item) in items.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.add_space(4.0);
+                                    }
+
+                                    let mut item_checked = self
+                                        .optional_selection
+                                        .is_file_enabled(&item.path, category);
+
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            let cb = ui
+                                                .add_enabled(
+                                                    !self.is_busy,
+                                                    egui::Checkbox::new(
+                                                        &mut item_checked,
+                                                        RichText::new(&item.display_name)
+                                                            .strong()
+                                                            .color(END_PEARL),
+                                                    ),
+                                                )
+                                                .on_hover_text(&item.path);
+
+                                            if cb.changed() {
+                                                self.optional_selection.set_file_enabled(
+                                                    category,
+                                                    &item.path,
+                                                    item_checked,
+                                                    &item_paths,
+                                                );
+                                                changed = true;
+                                            }
+
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {}",
+                                                            item.kind_label,
+                                                            format_human_size(item.size)
+                                                        ))
+                                                        .small()
+                                                        .color(PURPUR_MIST),
+                                                    );
+                                                },
+                                            );
+                                        });
+
+                                        if !item.description.trim().is_empty() {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(24.0);
+                                                ui.label(
+                                                    RichText::new(&item.description)
+                                                        .small()
+                                                        .color(PURPUR_MIST),
+                                                );
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
                 }
             }
         });
@@ -752,15 +1110,30 @@ impl ShulkerSyncApp {
             ui.add_space(10.0);
 
             let toggle_text = if self.show_technical_section {
-                "- Ocultar logs técnicos"
+                "Ocultar logs técnicos"
             } else {
-                "+ Mostrar logs técnicos"
+                "Mostrar logs técnicos"
             };
             ui.horizontal(|ui| {
+                let chevron_color = if self.show_technical_section {
+                    SHULKER_VIOLET_HOVER
+                } else {
+                    PURPUR_MIST
+                };
+                let mut toggle_logs = false;
+                if draw_chevron(ui, self.show_technical_section, chevron_color).clicked() {
+                    toggle_logs = true;
+                }
                 if ui
-                    .button(RichText::new(toggle_text).small().color(PURPUR_MIST))
+                    .add(
+                        Button::new(RichText::new(toggle_text).small().color(PURPUR_MIST))
+                            .frame(false),
+                    )
                     .clicked()
                 {
+                    toggle_logs = true;
+                }
+                if toggle_logs {
                     self.show_technical_section = !self.show_technical_section;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -846,9 +1219,23 @@ impl eframe::App for ShulkerSyncApp {
 fn category_ui_label(category: FileCategory) -> &'static str {
     match category {
         FileCategory::Required => "Obligatorios del servidor",
-        FileCategory::ClientMod => "Mods recomendados del cliente",
-        FileCategory::ClientVisuals => "Mejoras visuales",
+        FileCategory::ClientMod => "Mods recomendados",
+        FileCategory::ClientVisuals => "Mejoras visuales recomendadas",
         FileCategory::ClientConfig => "Configuraciones recomendadas",
+    }
+}
+
+#[must_use]
+fn format_human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -873,10 +1260,17 @@ mod tests {
         let prefs = UserPreferences {
             manifest_url_override: Some("https://example.com/manifest.json".to_string()),
             last_target_dir: Some(dir.path().to_path_buf()),
-            enabled_categories: FileCategory::default_enabled_optional(),
+            ..UserPreferences::default()
         };
 
-        let mut app = ShulkerSyncApp::new(cmd_tx, event_rx, rt.handle().clone(), None, prefs);
+        let mut app = ShulkerSyncApp::new_with_detected_launchers(
+            cmd_tx,
+            event_rx,
+            rt.handle().clone(),
+            None,
+            prefs,
+            Vec::new(),
+        );
 
         // Startup triggers initial CheckRemote when manifest URL is configured
         assert!(matches!(cmd_rx.try_recv()?, UiCommand::CheckRemote { .. }));
@@ -899,6 +1293,24 @@ mod tests {
             available_optional_categories: vec![
                 FileCategory::ClientMod,
                 FileCategory::ClientVisuals,
+            ],
+            optional_files: vec![
+                OptionalFileItem {
+                    path: "mods/sodium-neoforge-0.8.15+mc1.21.1.jar".to_string(),
+                    display_name: "Sodium".to_string(),
+                    description: "Optimiza el motor gráfico y aumenta los FPS.".to_string(),
+                    category: FileCategory::ClientMod,
+                    kind_label: "Mod",
+                    size: 910_200,
+                },
+                OptionalFileItem {
+                    path: "resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string(),
+                    display_name: "Fresh Animations".to_string(),
+                    description: "Animaciones fluidas para los mobs.".to_string(),
+                    category: FileCategory::ClientVisuals,
+                    kind_label: "Resourcepack",
+                    size: 2_048_000,
+                },
             ],
             pending_changes: Some(3),
             has_existing_install: false,
@@ -947,20 +1359,96 @@ mod tests {
     }
 
     #[test]
+    fn falls_back_from_deleted_saved_path_and_switches_detected_launchers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = test_runtime()?;
+        let mc_dir = tempdir()?;
+        let prism_dir = tempdir()?;
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+
+        // Simulate stale deleted path in preferences.json + two detected launchers
+        let prefs = UserPreferences {
+            manifest_url_override: None,
+            last_target_dir: Some(PathBuf::from("/nonexistent/deleted/launcher-dir")),
+            ..UserPreferences::default()
+        };
+        let detected = vec![
+            DetectedLauncher {
+                mode: LauncherMode::PrismInstance,
+                path: prism_dir.path().to_path_buf(),
+                last_activity_secs: 200,
+                has_existing_sync: false,
+            },
+            DetectedLauncher {
+                mode: LauncherMode::Standard,
+                path: mc_dir.path().to_path_buf(),
+                last_activity_secs: 100,
+                has_existing_sync: false,
+            },
+        ];
+
+        let mut app = ShulkerSyncApp::new_with_detected_launchers(
+            cmd_tx,
+            event_rx,
+            rt.handle().clone(),
+            None,
+            prefs,
+            detected.clone(),
+        );
+
+        // Deleted saved path ignored -> picked top-ranked Prism launcher automatically
+        assert_eq!(app.target_dir.as_deref(), Some(prism_dir.path()));
+        assert_eq!(app.effective_mode(), LauncherMode::PrismInstance);
+
+        // Switching to Standard candidate updates path and effective mode cleanly
+        app.select_detected_launcher(&detected[1]);
+        assert_eq!(app.target_dir.as_deref(), Some(mc_dir.path()));
+        assert_eq!(app.effective_mode(), LauncherMode::Standard);
+
+        Ok(())
+    }
+
+    #[test]
     fn renders_full_layout_headlessly_without_panicking() -> Result<(), Box<dyn std::error::Error>> {
         let rt = test_runtime()?;
         let dir = tempdir()?;
+        let other_dir = tempdir()?;
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         let prefs = UserPreferences {
             manifest_url_override: Some("https://example.com/manifest.json".to_string()),
             last_target_dir: Some(dir.path().to_path_buf()),
-            enabled_categories: FileCategory::default_enabled_optional(),
+            ..UserPreferences::default()
         };
 
-        let mut app = ShulkerSyncApp::new(cmd_tx, event_rx, rt.handle().clone(), None, prefs);
+        let detected = vec![
+            DetectedLauncher {
+                mode: LauncherMode::PrismInstance,
+                path: dir.path().to_path_buf(),
+                last_activity_secs: 200,
+                has_existing_sync: false,
+            },
+            DetectedLauncher {
+                mode: LauncherMode::Standard,
+                path: other_dir.path().to_path_buf(),
+                last_activity_secs: 100,
+                has_existing_sync: false,
+            },
+        ];
+
+        let mut app = ShulkerSyncApp::new_with_detected_launchers(
+            cmd_tx,
+            event_rx,
+            rt.handle().clone(),
+            None,
+            prefs,
+            detected,
+        );
         app.show_technical_section = true;
+        app.expanded_categories.insert(FileCategory::ClientMod);
+        app.expanded_categories.insert(FileCategory::ClientVisuals);
 
         event_tx.send(WorkerEvent::UpdateAvailable(UpdateInfo {
             current_version: "0.1.0".to_string(),
@@ -976,7 +1464,28 @@ mod tests {
             minecraft_version: "1.21.1".to_string(),
             neoforge_version: Some("21.1.268".to_string()),
             required_java: 21,
-            available_optional_categories: FileCategory::ALL_OPTIONAL.to_vec(),
+            available_optional_categories: vec![
+                FileCategory::ClientMod,
+                FileCategory::ClientVisuals,
+            ],
+            optional_files: vec![
+                OptionalFileItem {
+                    path: "mods/sodium-neoforge-0.8.15+mc1.21.1.jar".to_string(),
+                    display_name: "Sodium".to_string(),
+                    description: "Optimiza el motor gráfico y aumenta los FPS.".to_string(),
+                    category: FileCategory::ClientMod,
+                    kind_label: "Mod",
+                    size: 910_200,
+                },
+                OptionalFileItem {
+                    path: "resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string(),
+                    display_name: "Fresh Animations".to_string(),
+                    description: "Animaciones fluidas para los mobs.".to_string(),
+                    category: FileCategory::ClientVisuals,
+                    kind_label: "Resourcepack",
+                    size: 2_048_000,
+                },
+            ],
             pending_changes: Some(2),
             has_existing_install: true,
         }))?;

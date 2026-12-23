@@ -12,7 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{LOCKFILE_NAME, SUPPORTED_SCHEMA_VERSION};
 use crate::manifest::{
-    FileCategory, HashFormat, Manifest, ManifestError, ManifestFile, sanitize_relative_path,
+    FileCategory, HashFormat, Manifest, ManifestError, ManifestFile, OptionalSelection,
+    sanitize_relative_path,
 };
 
 pub const DEFAULT_CONCURRENCY: usize = 8;
@@ -72,6 +73,10 @@ pub struct Lockfile {
     pub neoforge_version: Option<String>,
     #[serde(default)]
     pub enabled_categories: Vec<FileCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_optional_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_optional_files: Vec<String>,
     #[serde(default)]
     pub files: BTreeMap<String, LockedFile>,
 }
@@ -234,7 +239,19 @@ pub async fn plan_sync(
     previous_lockfile: Option<&Lockfile>,
     force_repair: bool,
 ) -> Result<SyncPlan, SyncError> {
-    let target_files = manifest.files_for_categories(enabled_categories);
+    let selection = OptionalSelection::from_categories(enabled_categories.to_vec());
+    plan_sync_with_selection(game_dir, manifest, &selection, previous_lockfile, force_repair).await
+}
+
+/// Calculates the synchronization diff using granular category + per-file [`OptionalSelection`].
+pub async fn plan_sync_with_selection(
+    game_dir: &Path,
+    manifest: &Manifest,
+    selection: &OptionalSelection,
+    previous_lockfile: Option<&Lockfile>,
+    force_repair: bool,
+) -> Result<SyncPlan, SyncError> {
+    let target_files = manifest.files_for_selection(selection);
 
     let mut preserve_set = HashSet::with_capacity(manifest.preserve_files.len());
     for preserved in &manifest.preserve_files {
@@ -362,12 +379,7 @@ pub async fn plan_sync(
     })
 }
 
-/// Executes the full synchronization flow:
-/// 1. Loads previous lockfile and computes diff via [`plan_sync`].
-/// 2. Deletes tracked files that are no longer needed (never deleting untracked or preserved files).
-/// 3. Concurrently downloads missing/changed files (`buffer_unordered(concurrency)`) to `.part`,
-///    verifies hash in flight, retries with exponential backoff, and atomically renames on success.
-/// 4. Atomically writes `.shulkersync.lock.json` ONLY if every operation succeeded.
+/// Executes the full synchronization flow using category-level selection.
 pub async fn sync_instance<F>(
     client: &reqwest::Client,
     game_dir: &Path,
@@ -379,11 +391,32 @@ pub async fn sync_instance<F>(
 where
     F: Fn(SyncProgress) + Send + Sync,
 {
+    let selection = OptionalSelection::from_categories(enabled_categories.to_vec());
+    sync_instance_with_selection(client, game_dir, manifest, &selection, options, on_progress).await
+}
+
+/// Executes the full synchronization flow using granular category + per-file [`OptionalSelection`]:
+/// 1. Loads previous lockfile and computes diff via [`plan_sync_with_selection`].
+/// 2. Deletes tracked files that are no longer needed (never deleting untracked or preserved files).
+/// 3. Concurrently downloads missing/changed files (`buffer_unordered(concurrency)`) to `.part`,
+///    verifies hash in flight, retries with exponential backoff, and atomically renames on success.
+/// 4. Atomically writes `.shulkersync.lock.json` ONLY if every operation succeeded.
+pub async fn sync_instance_with_selection<F>(
+    client: &reqwest::Client,
+    game_dir: &Path,
+    manifest: &Manifest,
+    selection: &OptionalSelection,
+    options: &SyncOptions,
+    on_progress: F,
+) -> Result<SyncReport, SyncError>
+where
+    F: Fn(SyncProgress) + Send + Sync,
+{
     let previous_lockfile = load_lockfile(game_dir).await?;
-    let plan = plan_sync(
+    let plan = plan_sync_with_selection(
         game_dir,
         manifest,
-        enabled_categories,
+        selection,
         previous_lockfile.as_ref(),
         options.force_repair,
     )
@@ -474,7 +507,7 @@ where
     // Preserve deterministic ordering of enabled optional categories in the lockfile.
     let enabled_optional: Vec<FileCategory> = FileCategory::ALL_OPTIONAL
         .into_iter()
-        .filter(|cat| enabled_categories.contains(cat))
+        .filter(|cat| selection.enabled_categories.contains(cat))
         .collect();
 
     // Never track user-preserved files that were skipped (only track files actually synced/verified).
@@ -491,6 +524,8 @@ where
         minecraft_version: manifest.minecraft.version.clone(),
         neoforge_version: manifest.minecraft.neoforge_version.clone(),
         enabled_categories: enabled_optional,
+        disabled_optional_files: selection.disabled_files.clone(),
+        enabled_optional_files: selection.enabled_files.clone(),
         files: new_files,
     };
 
@@ -944,6 +979,8 @@ mod tests {
                     size: required_bytes.len() as u64,
                     side: FileSide::Both,
                     category: FileCategory::Required,
+                    name: None,
+                    description: None,
                 },
                 ManifestFile {
                     path: "mods/recommended-client.jar".to_string(),
@@ -953,6 +990,8 @@ mod tests {
                     size: client_mod_bytes.len() as u64,
                     side: FileSide::Client,
                     category: FileCategory::ClientMod,
+                    name: None,
+                    description: None,
                 },
                 ManifestFile {
                     path: "resourcepacks/recommended.zip".to_string(),
@@ -962,6 +1001,8 @@ mod tests {
                     size: rp_bytes.len() as u64,
                     side: FileSide::Client,
                     category: FileCategory::ClientVisuals,
+                    name: None,
+                    description: None,
                 },
                 ManifestFile {
                     path: "config/client-preserved.toml".to_string(),
@@ -971,6 +1012,8 @@ mod tests {
                     size: cfg_bytes.len() as u64,
                     side: FileSide::Client,
                     category: FileCategory::ClientConfig,
+                    name: None,
+                    description: None,
                 },
             ],
         );
@@ -1087,6 +1130,8 @@ mod tests {
                 size: 24,
                 side: FileSide::Both,
                 category: FileCategory::Required,
+                name: None,
+                description: None,
             }],
         );
 
@@ -1142,6 +1187,8 @@ mod tests {
                 size: payload.len() as u64,
                 side: FileSide::Both,
                 category: FileCategory::Required,
+                name: None,
+                description: None,
             }],
         );
 
@@ -1189,6 +1236,124 @@ mod tests {
         .await?;
         assert_eq!(repair_report.downloaded, vec!["mods/flaky.jar"]);
         assert_eq!(tokio::fs::read(&file_path).await?, payload);
+
+        server_handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_handles_individual_optional_file_selection_within_category()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sodium = b"sodium-bytes".to_vec();
+        let minimap = b"minimap-bytes".to_vec();
+        let worldmap = b"worldmap-bytes".to_vec();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/sodium.jar".to_string(),
+            MockRoute {
+                body: sodium.clone(),
+                fail_times: 0,
+            },
+        );
+        routes.insert(
+            "/minimap.jar".to_string(),
+            MockRoute {
+                body: minimap.clone(),
+                fail_times: 0,
+            },
+        );
+        routes.insert(
+            "/worldmap.jar".to_string(),
+            MockRoute {
+                body: worldmap.clone(),
+                fail_times: 0,
+            },
+        );
+
+        let (base_url, _, server_handle) = start_mock_server(routes).await?;
+        let client = build_http_client()?;
+        let game_dir = tempdir()?;
+
+        let manifest = make_manifest(
+            &base_url,
+            vec![],
+            vec![
+                ManifestFile {
+                    path: "mods/sodium.jar".to_string(),
+                    url: format!("{base_url}/sodium.jar"),
+                    hash: sha256_hex(&sodium),
+                    hash_format: HashFormat::Sha256,
+                    size: sodium.len() as u64,
+                    side: FileSide::Client,
+                    category: FileCategory::ClientMod,
+                    name: Some("Sodium".to_string()),
+                    description: None,
+                },
+                ManifestFile {
+                    path: "mods/xaerominimap.jar".to_string(),
+                    url: format!("{base_url}/minimap.jar"),
+                    hash: sha256_hex(&minimap),
+                    hash_format: HashFormat::Sha256,
+                    size: minimap.len() as u64,
+                    side: FileSide::Client,
+                    category: FileCategory::ClientMod,
+                    name: None,
+                    description: None,
+                },
+                ManifestFile {
+                    path: "mods/xaeroworldmap.jar".to_string(),
+                    url: format!("{base_url}/worldmap.jar"),
+                    hash: sha256_hex(&worldmap),
+                    hash_format: HashFormat::Sha256,
+                    size: worldmap.len() as u64,
+                    side: FileSide::Client,
+                    category: FileCategory::ClientMod,
+                    name: None,
+                    description: None,
+                },
+            ],
+        );
+
+        // First sync installs all 3 ClientMod items
+        let mut selection = OptionalSelection::default();
+        let report1 = sync_instance_with_selection(
+            &client,
+            game_dir.path(),
+            &manifest,
+            &selection,
+            &fast_options(false),
+            |_| {},
+        )
+        .await?;
+        assert_eq!(report1.downloaded.len(), 3);
+
+        // User unchecks ONLY xaeroworldmap.jar inside ClientMod
+        let paths = [
+            "mods/sodium.jar",
+            "mods/xaerominimap.jar",
+            "mods/xaeroworldmap.jar",
+        ];
+        selection.set_file_enabled(
+            FileCategory::ClientMod,
+            "mods/xaeroworldmap.jar",
+            false,
+            &paths,
+        );
+
+        let report2 = sync_instance_with_selection(
+            &client,
+            game_dir.path(),
+            &manifest,
+            &selection,
+            &fast_options(false),
+            |_| {},
+        )
+        .await?;
+        assert_eq!(report2.deleted, vec!["mods/xaeroworldmap.jar"]);
+        assert!(game_dir.path().join("mods/sodium.jar").exists());
+        assert!(game_dir.path().join("mods/xaerominimap.jar").exists());
+        assert!(!game_dir.path().join("mods/xaeroworldmap.jar").exists());
 
         server_handle.abort();
         Ok(())
