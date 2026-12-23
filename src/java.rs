@@ -1,3 +1,8 @@
+//! Detección de Java del sistema y bootstrap portable con Adoptium Temurin.
+//!
+//! Prioriza un binario `java` compatible ya instalado en `PATH`; si falta, descarga y extrae
+//! de forma segura (anti zip-slip / path traversal) un JRE portable en caché y localiza `bin/java`.
+
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};

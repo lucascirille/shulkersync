@@ -1,3 +1,8 @@
+//! Motor de auto-actualización de ShulkerSync contra `update.json`.
+//!
+//! Evalúa versiones vía SemVer (incluyendo `min_required_version` obligatorio), valida SHA-256
+//! antes de reemplazar el binario con `self-replace` y detecta ejecutables de solo lectura en `/nix/store`.
+
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
@@ -46,6 +51,9 @@ pub enum UpdateError {
 
     #[error("failed to replace current executable: {0}")]
     SelfReplace(std::io::Error),
+
+    #[error("executable at `{path}` is managed externally (Nix store is read-only); update via Nix/flake")]
+    ExternallyManagedPackage { path: PathBuf },
 
     #[error("failed to relaunch updated executable `{path}`: {source}")]
     Relaunch {
@@ -302,6 +310,27 @@ where
     Ok(staged_path)
 }
 
+/// Returns `true` if `exe_path` resides inside a read-only Nix store (`/nix/store/...`),
+/// where in-place binary replacement via `self-replace` cannot succeed.
+#[must_use]
+pub fn is_nix_store_executable(exe_path: &Path) -> bool {
+    if exe_path.starts_with("/nix/store") {
+        return true;
+    }
+    std::fs::canonicalize(exe_path)
+        .ok()
+        .is_some_and(|canonical| canonical.starts_with("/nix/store"))
+}
+
+/// Returns `true` if the currently running ShulkerSync executable is managed externally
+/// (e.g., installed via Nix / NixOS in `/nix/store`).
+#[must_use]
+pub fn is_self_update_managed_externally() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|path| is_nix_store_executable(&path))
+}
+
 /// Replaces the currently running executable with `staged_binary`, cleans up the staged file,
 /// and spawns a fresh instance of the updated executable.
 pub fn apply_self_update_and_relaunch(staged_binary: &Path) -> Result<(), UpdateError> {
@@ -309,6 +338,10 @@ pub fn apply_self_update_and_relaunch(staged_binary: &Path) -> Result<(), Update
         path: PathBuf::from("<current_exe>"),
         source,
     })?;
+
+    if is_nix_store_executable(&current_exe) {
+        return Err(UpdateError::ExternallyManagedPackage { path: current_exe });
+    }
 
     self_replace::self_replace(staged_binary).map_err(UpdateError::SelfReplace)?;
     let _ = std::fs::remove_file(staged_binary);
@@ -495,5 +528,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(bad_dir.path())?.count(), 0);
 
         Ok(())
+    }
+
+    #[test]
+    fn detects_read_only_nix_store_executable_paths() {
+        assert!(is_nix_store_executable(Path::new(
+            "/nix/store/abc123-shulkersync-0.1.4/bin/shulkersync"
+        )));
+        assert!(!is_nix_store_executable(Path::new(
+            "/usr/local/bin/shulkersync"
+        )));
+        assert!(!is_nix_store_executable(Path::new(
+            r"C:\Users\player\Downloads\shulkersync.exe"
+        )));
     }
 }

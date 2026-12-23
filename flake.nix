@@ -21,6 +21,7 @@
           cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
 
           runtimeLibs = with pkgs; [
+            dbus.lib
             libGL
             libxkbcommon
             wayland
@@ -106,10 +107,12 @@
               rustfmt
               cmake
               pkg-config
+              openjdk21_headless
             ];
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
               with pkgs;
               [
+                dbus.lib
                 libGL
                 libxkbcommon
                 wayland

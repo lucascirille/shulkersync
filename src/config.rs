@@ -1,13 +1,16 @@
+//! Configuración global, constantes de identidad, rutas del SO y preferencias locales de ShulkerSync.
+
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::fs_util::write_atomic_sync;
 use crate::launcher::LauncherMode;
 use crate::manifest::{FileCategory, OptionalSelection};
+use crate::memory::RamAllocation;
 
 pub const APP_NAME: &str = "ShulkerSync";
 pub const APP_ORGANIZATION: &str = "shulkersync";
@@ -121,6 +124,10 @@ impl AppPaths {
     }
 }
 
+const fn default_manage_launcher_ram() -> bool {
+    true
+}
+
 /// Local user preferences persisted across ShulkerSync launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPreferences {
@@ -136,6 +143,13 @@ pub struct UserPreferences {
     pub disabled_optional_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_optional_files: Vec<String>,
+    /// Si es `true`, ShulkerSync escribe la RAM asignada (recomendada o personalizada) en el launcher.
+    /// Si es `false`, no toca ninguna configuración de RAM del launcher.
+    #[serde(default = "default_manage_launcher_ram")]
+    pub manage_launcher_ram: bool,
+    /// Override manual del usuario sobre los sliders de RAM (`None` = seguir valor recomendado por `sysinfo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_ram_mb: Option<RamAllocation>,
 }
 
 impl Default for UserPreferences {
@@ -147,6 +161,8 @@ impl Default for UserPreferences {
             enabled_categories: FileCategory::default_enabled_optional(),
             disabled_optional_files: Vec::new(),
             enabled_optional_files: Vec::new(),
+            manage_launcher_ram: true,
+            custom_ram_mb: None,
         }
     }
 }
@@ -201,48 +217,18 @@ pub fn load_preferences(path: &Path) -> Result<UserPreferences, ConfigError> {
 
 /// Atomically persists user preferences using a sibling `.tmp` file and rename.
 pub fn save_preferences(path: &Path, prefs: &UserPreferences) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-
     let serialized = serde_json::to_vec_pretty(prefs).map_err(|source| ConfigError::Json {
         path: path.to_path_buf(),
         source,
     })?;
 
-    let tmp_path = temp_path_for(path);
-    {
-        let mut tmp_file = fs::File::create(&tmp_path).map_err(|source| ConfigError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        tmp_file
-            .write_all(&serialized)
-            .map_err(|source| ConfigError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        tmp_file.sync_all().map_err(|source| ConfigError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    Ok(())
+    write_atomic_sync(path, &serialized, false)
+        .map_err(|(err_path, source)| ConfigError::Io { path: err_path, source })
 }
 
+#[cfg(test)]
 fn temp_path_for(path: &Path) -> PathBuf {
-    let mut os_str = path.as_os_str().to_os_string();
-    os_str.push(".tmp");
-    PathBuf::from(os_str)
+    crate::fs_util::append_extension(path, ".tmp")
 }
 
 #[cfg(test)]
@@ -289,6 +275,8 @@ mod tests {
             enabled_categories: vec![FileCategory::ClientMod, FileCategory::ClientConfig],
             disabled_optional_files: vec!["mods/xaeroworldmap.jar".to_string()],
             enabled_optional_files: vec!["resourcepacks/FreshAnimations.zip".to_string()],
+            manage_launcher_ram: false,
+            custom_ram_mb: Some(RamAllocation::new(3072, 6144)),
         };
 
         save_preferences(&pref_path, &original)?;

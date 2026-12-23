@@ -1,11 +1,16 @@
+//! Interfaz gráfica síncrona en `egui`/`eframe` desacoplada del runtime Tokio.
+//!
+//! Sigue el patrón Command/Event ([`UiCommand`] / [`WorkerEvent`]) sobre canales `mpsc` para no
+//! bloquear nunca el bucle de renderizado durante red, diálogos `rfd` o descargas.
+
 pub mod theme;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use egui::{
-    Button, CentralPanel, Color32, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea,
-    Stroke, TextEdit, Ui, Vec2,
+    Button, CentralPanel, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke,
+    TextEdit, Ui, Vec2,
 };
 use tokio::sync::mpsc;
 
@@ -15,6 +20,11 @@ use crate::launcher::{
     discover_installed_launchers, is_prism_root_dir,
 };
 use crate::manifest::{FileCategory, OptionalSelection};
+use crate::memory::{
+    MIN_MAX_RAM_MB, MIN_SELECTABLE_RAM_MB, RAM_STEP_MB, RamAllocation, SystemMemoryInfo,
+    format_gb_label,
+};
+use crate::updater::is_self_update_managed_externally;
 use crate::ui::theme::{
     CHORUS_AMBER, CONTROL_RADIUS, DRAGON_ROSE, END_PEARL, END_VOID, ENDER_EMERALD, EmblemState,
     PURPUR_ELEVATED, PURPUR_MIST, SHULKER_SHELL, SHULKER_VIOLET, SHULKER_VIOLET_HOVER,
@@ -72,6 +82,7 @@ pub enum UiCommand {
         path: PathBuf,
         mode: LauncherMode,
         selection: OptionalSelection,
+        ram_allocation: Option<RamAllocation>,
         repair: bool,
     },
     ApplySelfUpdate,
@@ -113,9 +124,13 @@ pub struct ShulkerSyncApp {
     mode_override: Option<LauncherMode>,
     optional_selection: OptionalSelection,
     expanded_categories: HashSet<FileCategory>,
+    system_memory: SystemMemoryInfo,
+    manage_launcher_ram: bool,
+    selected_ram: RamAllocation,
 
     pack_summary: Option<PackSummary>,
     update_available: Option<UpdateInfo>,
+    self_update_externally_managed: bool,
 
     status_text: String,
     progress: f32,
@@ -164,6 +179,13 @@ impl ShulkerSyncApp {
             .to_string();
         let has_manifest_url = !effective_url.trim().is_empty();
         let optional_selection = prefs.optional_selection();
+        let system_memory = SystemMemoryInfo::detect();
+        let manage_launcher_ram = prefs.manage_launcher_ram;
+        let selected_ram = prefs
+            .custom_ram_mb
+            .map_or(system_memory.recommended, |custom| {
+                custom.normalized(system_memory.max_safe_mb)
+            });
 
         // Use saved target_dir only if it still exists on disk; otherwise auto-pick the top-ranked
         // discovered launcher (ignoring deleted/stale directories).
@@ -220,8 +242,12 @@ impl ShulkerSyncApp {
             mode_override,
             optional_selection,
             expanded_categories: HashSet::new(),
+            system_memory,
+            manage_launcher_ram,
+            selected_ram,
             pack_summary: None,
             update_available: None,
+            self_update_externally_managed: is_self_update_managed_externally(),
             status_text: initial_status,
             progress: 0.0,
             is_busy: false,
@@ -243,6 +269,15 @@ impl ShulkerSyncApp {
     #[must_use]
     pub fn effective_mode(&self) -> LauncherMode {
         self.mode_override.unwrap_or(self.detected_mode)
+    }
+
+    #[must_use]
+    pub fn effective_ram_allocation(&self) -> Option<RamAllocation> {
+        if self.manage_launcher_ram && self.effective_mode() != LauncherMode::Generic {
+            Some(self.selected_ram.normalized(self.system_memory.max_safe_mb))
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -365,6 +400,8 @@ impl ShulkerSyncApp {
         let Some(paths) = &self.paths else {
             return;
         };
+        let custom_ram_mb = (self.selected_ram != self.system_memory.recommended)
+            .then_some(self.selected_ram);
         let prefs = UserPreferences {
             manifest_url_override: self.manifest_url_override.clone(),
             last_target_dir: self.target_dir.clone(),
@@ -372,6 +409,8 @@ impl ShulkerSyncApp {
             enabled_categories: self.optional_selection.enabled_categories.clone(),
             disabled_optional_files: self.optional_selection.disabled_files.clone(),
             enabled_optional_files: self.optional_selection.enabled_files.clone(),
+            manage_launcher_ram: self.manage_launcher_ram,
+            custom_ram_mb,
         };
         if let Err(err) = save_preferences(&paths.preferences_path(), &prefs) {
             self.push_log(format!("[WARN] No se pudieron guardar preferencias: {err}"));
@@ -441,6 +480,7 @@ impl ShulkerSyncApp {
             path,
             mode: self.effective_mode(),
             selection: self.optional_selection.clone(),
+            ram_allocation: self.effective_ram_allocation(),
             repair,
         });
     }
@@ -491,6 +531,9 @@ impl ShulkerSyncApp {
                 // 3. Target directory & launcher mode card
                 self.render_target_card(ui);
 
+                // 3b. Optional launcher RAM allocation card (auto-detected via sysinfo + user sliders)
+                self.render_ram_card(ui);
+
                 // 4. Optional recommended client categories card (conditional on manifest)
                 self.render_recommended_card(ui);
 
@@ -514,12 +557,12 @@ impl ShulkerSyncApp {
         };
         let heading = if update.mandatory {
             format!(
-                "Actualización obligatoria de {APP_NAME}: v{} → v{}",
+                "Actualización obligatoria de {APP_NAME}: v{} -> v{}",
                 update.current_version, update.latest_version
             )
         } else {
             format!(
-                "Nueva versión de {APP_NAME}: v{} → v{}",
+                "Nueva versión de {APP_NAME}: v{} -> v{}",
                 update.current_version, update.latest_version
             )
         };
@@ -545,13 +588,24 @@ impl ShulkerSyncApp {
                     if !update.notes.trim().is_empty() {
                         ui.label(RichText::new(&update.notes).small().color(PURPUR_MIST));
                     }
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, button_label, !self.is_busy).clicked() {
-                        self.trigger_self_update();
+                    if self.self_update_externally_managed {
+                        ui.label(
+                            RichText::new(
+                                "Instalado vía Nix/NixOS (/nix/store): actualizá con `nix flake update` o `nix run`.",
+                            )
+                            .small()
+                            .color(CHORUS_AMBER),
+                        );
                     }
                 });
+
+                if !self.self_update_externally_managed {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, button_label, !self.is_busy).clicked() {
+                            self.trigger_self_update();
+                        }
+                    });
+                }
             });
         });
     }
@@ -602,69 +656,142 @@ impl ShulkerSyncApp {
                 });
             });
 
-            if self.detected_launchers.len() > 1 {
-                let candidates = self.detected_launchers.clone();
-                let mut clicked_candidate: Option<DetectedLauncher> = None;
+            let detected_candidates = self.detected_launchers.clone();
+            let mut chosen_detected: Option<DetectedLauncher> = None;
+            let mut chosen_manual_mode: Option<LauncherMode> = None;
+            let mut reset_to_auto = false;
 
+            if detected_candidates.len() > 1 {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Se detectaron varios launchers o carpetas previas. Confirmá cuál usás:",
+                        "Se detectaron varios launchers o carpetas previas. Elegí cuál usás:",
                     )
                     .small()
                     .color(CHORUS_AMBER),
                 );
-                ui.horizontal_wrapped(|ui| {
-                    for candidate in &candidates {
-                        let is_selected = self.effective_mode() == candidate.mode
-                            && self.target_dir.as_deref() == Some(candidate.path.as_path());
+            }
 
-                        let duplicate_mode = candidates
-                            .iter()
-                            .filter(|c| c.mode == candidate.mode)
-                            .count()
-                            > 1;
-                        let chip_text = if duplicate_mode {
-                            let tail = candidate
-                                .path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("carpeta");
-                            format!("{} ({tail})", candidate.mode.label())
-                        } else {
-                            candidate.mode.label().to_string()
-                        };
+            ui.add_space(6.0);
 
-                        let fill = if is_selected {
-                            Color32::from_rgba_unmultiplied(0x9B, 0x6B, 0xFF, 0x45)
-                        } else {
-                            PURPUR_ELEVATED
-                        };
-                        let stroke = if is_selected {
-                            Stroke::new(1.2, SHULKER_VIOLET)
-                        } else {
-                            Stroke::new(1.0, SHULKER_SHELL)
-                        };
-                        let label_color = if is_selected { END_PEARL } else { PURPUR_MIST };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Launcher:").small().color(PURPUR_MIST));
 
-                        let resp = ui
-                            .add_enabled(
-                                !self.is_busy,
-                                Button::new(RichText::new(chip_text).small().color(label_color))
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(CONTROL_RADIUS)),
-                            )
-                            .on_hover_text(candidate.path.display().to_string());
+                let current_mode = self.effective_mode();
+                let current_path = self.target_dir.as_deref();
+                let duplicate_detected_mode = |mode: LauncherMode| {
+                    detected_candidates
+                        .iter()
+                        .filter(|c| c.mode == mode)
+                        .count()
+                        > 1
+                };
 
-                        if resp.clicked() && !is_selected {
-                            clicked_candidate = Some(candidate.clone());
-                        }
+                let selected_label = if let Some(matched) = detected_candidates
+                    .iter()
+                    .find(|c| c.mode == current_mode && current_path == Some(c.path.as_path()))
+                {
+                    if duplicate_detected_mode(matched.mode) {
+                        let tail = matched
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("carpeta");
+                        format!("{} ({tail})", matched.mode.label())
+                    } else {
+                        matched.mode.label().to_string()
                     }
-                });
+                } else {
+                    current_mode.label().to_string()
+                };
 
-                if let Some(chosen) = clicked_candidate {
-                    self.select_detected_launcher(&chosen);
+                ComboBox::from_id_salt("launcher_unified_selector")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        if !detected_candidates.is_empty() {
+                            ui.label(
+                                RichText::new("Detectados en este equipo")
+                                    .small()
+                                    .color(PURPUR_MIST),
+                            );
+                            for candidate in &detected_candidates {
+                                let is_active = current_mode == candidate.mode
+                                    && current_path == Some(candidate.path.as_path());
+                                let item_label = if duplicate_detected_mode(candidate.mode) {
+                                    let tail = candidate
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("carpeta");
+                                    format!("{} ({tail})", candidate.mode.label())
+                                } else {
+                                    candidate.mode.label().to_string()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.is_busy,
+                                        egui::Button::selectable(is_active, item_label),
+                                    )
+                                    .on_hover_text(candidate.path.display().to_string())
+                                    .clicked()
+                                    && !is_active
+                                {
+                                    chosen_detected = Some(candidate.clone());
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Modo manual (carpeta actual)")
+                                    .small()
+                                    .color(PURPUR_MIST),
+                            );
+                        }
+
+                        for mode in LauncherMode::all() {
+                            let is_active = current_mode == mode
+                                && (detected_candidates.is_empty()
+                                    || !detected_candidates.iter().any(|c| {
+                                        c.mode == mode && current_path == Some(c.path.as_path())
+                                    }));
+                            if ui
+                                .add_enabled(
+                                    !self.is_busy,
+                                    egui::Button::selectable(is_active, mode.label()),
+                                )
+                                .clicked()
+                                && current_mode != mode
+                            {
+                                chosen_manual_mode = Some(mode);
+                            }
+                        }
+                    });
+
+                if self.mode_override.is_some()
+                    && ui
+                        .small_button(RichText::new("Usar autodetectado").color(PURPUR_MIST))
+                        .clicked()
+                {
+                    reset_to_auto = true;
+                }
+            });
+
+            if let Some(candidate) = chosen_detected {
+                self.select_detected_launcher(&candidate);
+            } else if let Some(mode) = chosen_manual_mode {
+                self.mode_override = if mode == self.detected_mode {
+                    None
+                } else {
+                    Some(mode)
+                };
+                self.persist_preferences();
+                if self.has_manifest_url {
+                    self.request_remote_check();
+                }
+            } else if reset_to_auto {
+                self.mode_override = None;
+                self.persist_preferences();
+                if self.has_manifest_url {
+                    self.request_remote_check();
                 }
             }
 
@@ -707,47 +834,6 @@ impl ShulkerSyncApp {
                 },
             );
 
-            ui.add_space(6.0);
-
-            let previous_mode = self.effective_mode();
-            let mut selected_mode = previous_mode;
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Modo de launcher:").small().color(PURPUR_MIST));
-
-                ComboBox::from_id_salt("launcher_mode_selector")
-                    .selected_text(selected_mode.label())
-                    .show_ui(ui, |ui| {
-                        for candidate in LauncherMode::all() {
-                            ui.selectable_value(&mut selected_mode, candidate, candidate.label());
-                        }
-                    });
-
-                if self.mode_override.is_some()
-                    && ui
-                        .small_button(RichText::new("Usar autodetectado").color(PURPUR_MIST))
-                        .clicked()
-                {
-                    self.mode_override = None;
-                    self.persist_preferences();
-                    if self.has_manifest_url {
-                        self.request_remote_check();
-                    }
-                }
-            });
-
-            if selected_mode != previous_mode {
-                self.mode_override = if selected_mode == self.detected_mode {
-                    None
-                } else {
-                    Some(selected_mode)
-                };
-                self.persist_preferences();
-                if self.has_manifest_url {
-                    self.request_remote_check();
-                }
-            }
-
             if self.effective_mode() == LauncherMode::Standard {
                 ui.add_space(4.0);
                 ui.label(
@@ -775,6 +861,161 @@ impl ShulkerSyncApp {
                 );
             }
         });
+    }
+
+    fn render_ram_card(&mut self, ui: &mut Ui) {
+        let mode = self.effective_mode();
+        if mode == LauncherMode::Generic {
+            return;
+        }
+
+        let is_tlauncher = mode == LauncherMode::TLauncher;
+        let mut persist_needed = false;
+
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let cb = ui.add_enabled(
+                    !self.is_busy,
+                    egui::Checkbox::new(
+                        &mut self.manage_launcher_ram,
+                        RichText::new("Ajustar RAM recomendada en el launcher")
+                            .strong()
+                            .color(END_PEARL),
+                    ),
+                );
+                if cb.changed() {
+                    persist_needed = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.manage_launcher_ram {
+                        let badge = if is_tlauncher {
+                            format!("Máx {}", format_gb_label(self.selected_ram.max_mb))
+                        } else {
+                            format!(
+                                "Mín {} · Máx {}",
+                                format_gb_label(self.selected_ram.min_mb),
+                                format_gb_label(self.selected_ram.max_mb)
+                            )
+                        };
+                        pill_badge(ui, &badge, SHULKER_VIOLET);
+                    } else {
+                        pill_badge(ui, "Manual (tu launcher)", PURPUR_MIST);
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+
+            if self.manage_launcher_ram {
+                let summary_text = if is_tlauncher {
+                    format!(
+                        "Equipo: {} RAM · Se asignarán {} de máxima en TLauncher. Desactivá esta opción si preferís configurarla desde tu launcher.",
+                        self.system_memory.total_label(),
+                        format_gb_label(self.selected_ram.max_mb),
+                    )
+                } else {
+                    format!(
+                        "Equipo: {} RAM · Se asignarán {} mín. (-Xms) y {} máx. (-Xmx). Desactivá esta opción si preferís configurarla desde tu launcher.",
+                        self.system_memory.total_label(),
+                        format_gb_label(self.selected_ram.min_mb),
+                        format_gb_label(self.selected_ram.max_mb),
+                    )
+                };
+                ui.label(RichText::new(summary_text).small().color(PURPUR_MIST));
+
+                ui.add_space(6.0);
+
+                let max_upper = self.system_memory.max_safe_mb.max(MIN_MAX_RAM_MB);
+                let mut max_mb = self.selected_ram.max_mb.clamp(MIN_MAX_RAM_MB, max_upper);
+                let mut min_mb = self.selected_ram.min_mb.clamp(MIN_SELECTABLE_RAM_MB, max_mb);
+
+                egui::Grid::new("ram_sliders_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        if !is_tlauncher {
+                            ui.label(RichText::new("Mínima (-Xms):").small().color(PURPUR_MIST));
+                            let min_resp = ui.add_enabled(
+                                !self.is_busy,
+                                egui::Slider::new(&mut min_mb, MIN_SELECTABLE_RAM_MB..=max_mb)
+                                    .step_by(f64::from(RAM_STEP_MB))
+                                    .custom_formatter(|v, _| format_gb_label(v.round() as u32)),
+                            );
+                            if min_resp.changed() {
+                                self.selected_ram.min_mb = min_mb;
+                            }
+                            if min_resp.drag_stopped() || min_resp.lost_focus() {
+                                persist_needed = true;
+                            }
+                            ui.end_row();
+                        }
+
+                        let max_label = if is_tlauncher {
+                            "RAM máxima:"
+                        } else {
+                            "Máxima (-Xmx):"
+                        };
+                        ui.label(RichText::new(max_label).small().color(PURPUR_MIST));
+                        let max_resp = ui.add_enabled(
+                            !self.is_busy,
+                            egui::Slider::new(&mut max_mb, MIN_MAX_RAM_MB..=max_upper)
+                                .step_by(f64::from(RAM_STEP_MB))
+                                .custom_formatter(|v, _| format_gb_label(v.round() as u32)),
+                        );
+                        if max_resp.changed() {
+                            self.selected_ram.max_mb = max_mb;
+                            if self.selected_ram.min_mb > max_mb {
+                                self.selected_ram.min_mb = max_mb;
+                            }
+                        }
+                        if max_resp.drag_stopped() || max_resp.lost_focus() {
+                            persist_needed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                let rec = self.system_memory.recommended;
+                if self.selected_ram != rec {
+                    ui.add_space(4.0);
+                    let reset_label = if is_tlauncher {
+                        format!("Usar recomendada ({})", format_gb_label(rec.max_mb))
+                    } else {
+                        format!(
+                            "Usar recomendada (Mín {} / Máx {})",
+                            format_gb_label(rec.min_mb),
+                            format_gb_label(rec.max_mb)
+                        )
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.is_busy,
+                            Button::new(RichText::new(reset_label).small().color(PURPUR_MIST))
+                                .fill(PURPUR_ELEVATED)
+                                .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        self.selected_ram = rec;
+                        persist_needed = true;
+                    }
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "ShulkerSync no modificará la RAM de tu launcher; podés ajustarla a tu gusto directamente ahí.",
+                    )
+                    .small()
+                    .color(PURPUR_MIST),
+                );
+            }
+        });
+
+        if persist_needed {
+            self.selected_ram = self.selected_ram.normalized(self.system_memory.max_safe_mb);
+            self.persist_preferences();
+        }
     }
 
     fn render_recommended_card(&mut self, ui: &mut Ui) {
@@ -1405,6 +1646,11 @@ mod tests {
         app.select_detected_launcher(&detected[1]);
         assert_eq!(app.target_dir.as_deref(), Some(mc_dir.path()));
         assert_eq!(app.effective_mode(), LauncherMode::Standard);
+
+        // RAM opt-in sends Some(...) for managed launchers and None when user disables it
+        assert!(app.effective_ram_allocation().is_some());
+        app.manage_launcher_ram = false;
+        assert!(app.effective_ram_allocation().is_none());
 
         Ok(())
     }

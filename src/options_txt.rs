@@ -1,9 +1,15 @@
+//! Sincronización segura de la clave `resourcePacks:` dentro de `options.txt`.
+//!
+//! Activa los resourcepacks gestionados por ShulkerSync y retira los desactivados sin modificar
+//! ninguna otra preferencia del jugador ni packs propios, creando backup `.bak` antes de escribir.
+
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+use crate::fs_util::write_atomic_sync;
 
 pub const OPTIONS_TXT_FILE_NAME: &str = "options.txt";
 const RESOURCE_PACKS_PREFIX: &str = "resourcePacks:";
@@ -195,49 +201,8 @@ fn dedup_ordered(iter: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 fn write_atomic(path: &Path, content: &[u8], backup_existing: bool) -> Result<(), OptionsTxtError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| OptionsTxtError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-
-    if backup_existing && path.exists() {
-        let bak_path = append_extension(path, ".bak");
-        fs::copy(path, &bak_path).map_err(|source| OptionsTxtError::Io {
-            path: bak_path,
-            source,
-        })?;
-    }
-
-    let tmp_path = append_extension(path, ".tmp");
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(|source| OptionsTxtError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.write_all(content)
-            .map_err(|source| OptionsTxtError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| OptionsTxtError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, path).map_err(|source| OptionsTxtError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
-}
-
-fn append_extension(path: &Path, suffix: &str) -> PathBuf {
-    let mut os_str = path.as_os_str().to_os_string();
-    os_str.push(suffix);
-    PathBuf::from(os_str)
+    write_atomic_sync(path, content, backup_existing)
+        .map_err(|(err_path, source)| OptionsTxtError::Io { path: err_path, source })
 }
 
 #[cfg(test)]

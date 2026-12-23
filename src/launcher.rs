@@ -1,7 +1,12 @@
+//! Detección multi-launcher, resolución de rutas y edición segura de configuraciones.
+//!
+//! Usa [`LauncherMode`] como estrategia estática (GoF: Strategy vía enum en Rust) para adaptar
+//! el aislamiento de archivos, la instalación de NeoForge y las mutaciones JSON/properties
+//! según el launcher (`PrismInstance`, `TLauncher`, `Standard`, `Generic`).
+
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +16,9 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 use crate::config::LOCKFILE_NAME;
+use crate::fs_util::write_atomic_sync;
 use crate::manifest::Manifest;
+use crate::memory::{RamAllocation, apply_ram_to_java_args};
 
 pub const PRISM_PACK_FILE: &str = "mmc-pack.json";
 pub const PRISM_INSTANCE_CFG_FILE: &str = "instance.cfg";
@@ -478,6 +485,17 @@ pub fn select_tlauncher_version_in_properties(
     props_path: &Path,
     version_id: &str,
 ) -> Result<bool, LauncherError> {
+    update_tlauncher_properties(props_path, version_id, None)
+}
+
+/// Updates `login.version.game` and, when `ram_allocation` is `Some`, `minecraft.memory.ram2`
+/// inside `tlauncher-2.0.properties` atomically with `.bak` backup.
+/// When `ram_allocation` is `None`, existing RAM settings in TLauncher are never modified.
+pub fn update_tlauncher_properties(
+    props_path: &Path,
+    version_id: &str,
+    ram_allocation: Option<RamAllocation>,
+) -> Result<bool, LauncherError> {
     if !props_path.is_file() {
         return Ok(false);
     }
@@ -497,17 +515,16 @@ pub fn select_tlauncher_version_in_properties(
         lines.pop();
     }
 
-    let desired_line = format!("login.version.game={version_id}");
-    if let Some(idx) = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with("login.version.game="))
-    {
-        if lines[idx].trim() == desired_line {
-            return Ok(false);
+    let mut changed = upsert_key_value_line(&mut lines, "login.version.game", version_id);
+    if let Some(ram) = ram_allocation {
+        let ram_str = ram.max_mb.to_string();
+        if upsert_key_value_line(&mut lines, "minecraft.memory.ram2", &ram_str) {
+            changed = true;
         }
-        lines[idx] = desired_line;
-    } else {
-        lines.push(desired_line);
+    }
+
+    if !changed {
+        return Ok(false);
     }
 
     let mut rendered = lines.join(line_ending);
@@ -515,35 +532,28 @@ pub fn select_tlauncher_version_in_properties(
         rendered.push_str(line_ending);
     }
 
-    let backup_path = append_extension(props_path, ".bak");
-    fs::copy(props_path, &backup_path).map_err(|source| LauncherError::Io {
-        path: backup_path,
-        source,
-    })?;
-
-    let tmp_path = append_extension(props_path, ".tmp");
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(|source| LauncherError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.write_all(rendered.as_bytes())
-            .map_err(|source| LauncherError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| LauncherError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, props_path).map_err(|source| LauncherError::Io {
-        path: props_path.to_path_buf(),
-        source,
-    })?;
+    write_atomic_sync(props_path, rendered.as_bytes(), true)
+        .map_err(|(path, source)| LauncherError::Io { path, source })?;
 
     Ok(true)
+}
+
+fn upsert_key_value_line(lines: &mut Vec<String>, key: &str, value: &str) -> bool {
+    let prefix = format!("{key}=");
+    let desired = format!("{key}={value}");
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with(&prefix))
+    {
+        if lines[idx].trim() == desired {
+            return false;
+        }
+        lines[idx] = desired;
+        true
+    } else {
+        lines.push(desired);
+        true
+    }
 }
 
 /// Discovers all valid installed Minecraft launchers on this machine, ranked by:
@@ -860,10 +870,15 @@ pub fn check_tlauncher_untracked_mods_warning(
     }
 }
 
-/// Creates required directories and applies launcher-specific JSON mutations (`mmc-pack.json` or `launcher_profiles.json`).
+/// Creates required directories and applies launcher-specific mutations (`mmc-pack.json`,
+/// `instance.cfg`, `launcher_profiles.json`, or `tlauncher-2.0.properties`).
+///
+/// When `ram_allocation` is `Some`, updates the launcher's memory allocation; when `None`,
+/// leaves existing launcher memory settings completely untouched.
 pub fn prepare_launcher_target(
     target: &ResolvedLauncherTarget,
     manifest: &Manifest,
+    ram_allocation: Option<RamAllocation>,
 ) -> Result<(), LauncherError> {
     fs::create_dir_all(&target.game_dir).map_err(|source| LauncherError::Io {
         path: target.game_dir.clone(),
@@ -872,7 +887,7 @@ pub fn prepare_launcher_target(
 
     match target.mode {
         LauncherMode::PrismInstance => {
-            ensure_prism_instance_cfg(&target.root_dir, &manifest.server.name)?;
+            ensure_prism_instance_cfg(&target.root_dir, &manifest.server.name, ram_allocation)?;
             update_prism_mmc_pack(
                 &target.root_dir,
                 &manifest.minecraft.version,
@@ -895,6 +910,7 @@ pub fn prepare_launcher_target(
                 &manifest.server.name,
                 &version_id,
                 &target.game_dir,
+                ram_allocation,
             )?;
         }
         LauncherMode::TLauncher => {
@@ -909,7 +925,7 @@ pub fn prepare_launcher_target(
                         || manifest.minecraft.version.clone(),
                         neoforge_version_id,
                     );
-                let _ = select_tlauncher_version_in_properties(&props_path, &version_id);
+                let _ = update_tlauncher_properties(&props_path, &version_id, ram_allocation);
             }
         }
         LauncherMode::Generic => {}
@@ -918,43 +934,113 @@ pub fn prepare_launcher_target(
     Ok(())
 }
 
-/// Creates a minimal `instance.cfg` if missing so Prism Launcher recognizes newly created instances.
-fn ensure_prism_instance_cfg(instance_dir: &Path, server_name: &str) -> Result<(), LauncherError> {
+/// Creates a minimal `instance.cfg` if missing, and when `ram_allocation` is `Some`,
+/// sets `OverrideMemory`, `MinMemAlloc`, and `MaxMemAlloc` under `[General]` atomically
+/// (with `.bak` backup when mutating an existing file).
+fn ensure_prism_instance_cfg(
+    instance_dir: &Path,
+    server_name: &str,
+    ram_allocation: Option<RamAllocation>,
+) -> Result<(), LauncherError> {
     let cfg_path = instance_dir.join(PRISM_INSTANCE_CFG_FILE);
-    if cfg_path.exists() {
+    if !cfg_path.exists() {
+        let mut content = format!(
+            "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname={server_name}\n"
+        );
+        if let Some(ram) = ram_allocation {
+            content.push_str(&format!(
+                "OverrideMemory=true\nMinMemAlloc={}\nMaxMemAlloc={}\n",
+                ram.min_mb, ram.max_mb
+            ));
+        }
+        return write_atomic_sync(&cfg_path, content.as_bytes(), false)
+            .map_err(|(path, source)| LauncherError::Io { path, source });
+    }
+
+    let Some(ram) = ram_allocation else {
+        return Ok(());
+    };
+
+    let raw = fs::read_to_string(&cfg_path).map_err(|source| LauncherError::Io {
+        path: cfg_path.clone(),
+        source,
+    })?;
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = raw.ends_with('\n');
+
+    let mut lines: Vec<String> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if had_trailing_newline && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+
+    let min_str = ram.min_mb.to_string();
+    let max_str = ram.max_mb.to_string();
+    let mut changed = false;
+    changed |= upsert_ini_general_key(&mut lines, "OverrideMemory", "true");
+    changed |= upsert_ini_general_key(&mut lines, "MinMemAlloc", &min_str);
+    changed |= upsert_ini_general_key(&mut lines, "MaxMemAlloc", &max_str);
+
+    if !changed {
         return Ok(());
     }
 
-    fs::create_dir_all(instance_dir).map_err(|source| LauncherError::Io {
-        path: instance_dir.to_path_buf(),
-        source,
-    })?;
-
-    let content = format!(
-        "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname={server_name}\n"
-    );
-    let tmp_path = append_extension(&cfg_path, ".tmp");
-    {
-        let mut tmp = fs::File::create(&tmp_path).map_err(|source| LauncherError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        tmp.write_all(content.as_bytes())
-            .map_err(|source| LauncherError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        tmp.sync_all().map_err(|source| LauncherError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
+    let mut rendered = lines.join(line_ending);
+    if had_trailing_newline || !rendered.is_empty() {
+        rendered.push_str(line_ending);
     }
-    fs::rename(&tmp_path, &cfg_path).map_err(|source| LauncherError::Io {
-        path: cfg_path,
-        source,
-    })?;
 
-    Ok(())
+    write_atomic_sync(&cfg_path, rendered.as_bytes(), true)
+        .map_err(|(path, source)| LauncherError::Io { path, source })
+}
+
+/// Actualiza o inserta `key=value` dentro de la sección `[General]` de un INI de Prism/MultiMC,
+/// preservando cualquier otra sección (`[Section]`) y comentario del archivo.
+fn upsert_ini_general_key(lines: &mut Vec<String>, key: &str, value: &str) -> bool {
+    let prefix = format!("{key}=");
+    let desired = format!("{key}={value}");
+
+    let general_header = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case("[General]"));
+
+    let (section_start, section_end) = if let Some(start) = general_header {
+        let next_section = lines[start + 1..]
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .map_or(lines.len(), |rel| start + 1 + rel);
+        (start + 1, next_section)
+    } else {
+        // Algunos `instance.cfg` antiguos no tienen encabezado `[General]` (claves en raíz)
+        let first_section = lines
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .unwrap_or(lines.len());
+        (0, first_section)
+    };
+
+    if let Some(rel_idx) = lines[section_start..section_end]
+        .iter()
+        .position(|l| l.trim_start().starts_with(&prefix))
+    {
+        let idx = section_start + rel_idx;
+        if lines[idx].trim() == desired {
+            return false;
+        }
+        lines[idx] = desired;
+        true
+    } else {
+        lines.insert(section_end, desired);
+        true
+    }
 }
 
 /// Safely updates or inserts `net.minecraft` (and `net.neoforged` when requested by the manifest)
@@ -1062,14 +1148,18 @@ fn format_iso8601_utc(time: SystemTime) -> String {
 
 /// Safely inserts or updates profile `<server_slug>` in `launcher_profiles.json` using `serde_json::Value`,
 /// setting `"lastVersionId"` (`neoforge-<ver>` or Minecraft version), `"gameDir"`, `"lastUsed"`, and
-/// sensible defaults (`"created"`, `"icon"`, `"javaArgs"` with `-Xmx4G`) when creating a new profile,
-/// while preserving all unrelated profiles and user-customized keys, with `.bak` backup and atomic write.
+/// sensible defaults (`"created"`, `"icon"`) when creating a new profile, while preserving all unrelated
+/// profiles and user-customized keys, with `.bak` backup and atomic write.
+///
+/// When `ram_allocation` is `Some`, updates `-Xms` and `-Xmx` inside `"javaArgs"` (preserving any other
+/// custom JVM flags). When `ram_allocation` is `None`, `"javaArgs"` is left completely untouched.
 pub fn update_standard_launcher_profile(
     mc_dir: &Path,
     server_slug: &str,
     server_name: &str,
     last_version_id: &str,
     game_dir: &Path,
+    ram_allocation: Option<RamAllocation>,
 ) -> Result<PathBuf, LauncherError> {
     let profiles_path = mc_dir.join(STANDARD_PROFILES_FILE);
     let mut root = if profiles_path.exists() {
@@ -1120,9 +1210,11 @@ pub fn update_standard_launcher_profile(
     profile_obj
         .entry("icon".to_string())
         .or_insert_with(|| Value::String("Furnace".to_string()));
-    profile_obj
-        .entry("javaArgs".to_string())
-        .or_insert_with(|| Value::String(DEFAULT_STANDARD_JAVA_ARGS.to_string()));
+    if let Some(ram) = ram_allocation {
+        let existing_args = profile_obj.get("javaArgs").and_then(Value::as_str);
+        let updated_args = apply_ram_to_java_args(existing_args, ram);
+        profile_obj.insert("javaArgs".to_string(), Value::String(updated_args));
+    }
     profile_obj
         .entry("created".to_string())
         .or_insert_with(|| Value::String(now_iso.clone()));
@@ -1153,56 +1245,13 @@ fn read_json_value(path: &Path) -> Result<Value, LauncherError> {
 
 /// Creates a `<path>.bak` backup if `path` exists, then atomically writes `value` via `<path>.tmp` + `rename`.
 pub fn backup_and_write_json_atomic(path: &Path, value: &Value) -> Result<(), LauncherError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| LauncherError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-
-    if path.exists() {
-        let bak_path = append_extension(path, ".bak");
-        fs::copy(path, &bak_path).map_err(|source| LauncherError::Io {
-            path: bak_path,
-            source,
-        })?;
-    }
-
     let serialized = serde_json::to_vec_pretty(value).map_err(|source| LauncherError::Json {
         path: path.to_path_buf(),
         source,
     })?;
 
-    let tmp_path = append_extension(path, ".tmp");
-    {
-        let mut tmp_file = fs::File::create(&tmp_path).map_err(|source| LauncherError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        tmp_file
-            .write_all(&serialized)
-            .map_err(|source| LauncherError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        tmp_file.sync_all().map_err(|source| LauncherError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, path).map_err(|source| LauncherError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    Ok(())
-}
-
-fn append_extension(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
+    write_atomic_sync(path, &serialized, true)
+        .map_err(|(err_path, source)| LauncherError::Io { path: err_path, source })
 }
 
 #[cfg(test)]
@@ -1293,7 +1342,7 @@ mod tests {
         assert!(!target.install_neoforge);
         assert_eq!(target.game_dir, root.join("minecraft"));
 
-        prepare_launcher_target(&target, &manifest)?;
+        prepare_launcher_target(&target, &manifest, None)?;
         assert!(root.join("minecraft").is_dir());
 
         // Backup matches exact original content and no .tmp remains
@@ -1358,10 +1407,14 @@ mod tests {
         );
         assert_eq!(target.game_dir, target.root_dir.join("minecraft"));
 
-        prepare_launcher_target(&target, &manifest)?;
+        prepare_launcher_target(&target, &manifest, Some(RamAllocation::new(4096, 6144)))?;
         assert!(target.root_dir.join(PRISM_INSTANCE_CFG_FILE).is_file());
         assert!(target.root_dir.join(PRISM_PACK_FILE).is_file());
         assert!(target.game_dir.is_dir());
+        let cfg_text = fs::read_to_string(target.root_dir.join(PRISM_INSTANCE_CFG_FILE))?;
+        assert!(cfg_text.contains("OverrideMemory=true\n"));
+        assert!(cfg_text.contains("MinMemAlloc=4096\n"));
+        assert!(cfg_text.contains("MaxMemAlloc=6144\n"));
 
         Ok(())
     }
@@ -1397,7 +1450,8 @@ mod tests {
         assert!(target.install_neoforge);
         assert_eq!(target.game_dir, mc_dir.join("instances").join("end-realms"));
 
-        prepare_launcher_target(&target, &manifest)?;
+        // When ram_allocation is None, user's custom javaArgs (-Xmx6G) is left untouched
+        prepare_launcher_target(&target, &manifest, None)?;
         assert!(target.game_dir.is_dir());
 
         let bak_path = mc_dir.join("launcher_profiles.json.bak");
@@ -1422,14 +1476,18 @@ mod tests {
         assert!(srv["created"].as_str().is_some_and(|s| s.ends_with('Z')));
         assert!(srv["lastUsed"].as_str().is_some_and(|s| s.ends_with('Z')));
 
-        // Fresh profile gets sensible defaults (-Xmx4G, icon, created, lastUsed)
+        // Fresh profile with RAM allocation applies -Xms/-Xmx + G1GC flags
         let fresh_dir = tempdir()?;
         fs::write(
             fresh_dir.path().join(STANDARD_PROFILES_FILE),
             serde_json::to_vec(&json!({ "profiles": {} }))?,
         )?;
         let fresh_target = resolve_launcher_target(fresh_dir.path(), None, &manifest);
-        prepare_launcher_target(&fresh_target, &manifest)?;
+        prepare_launcher_target(
+            &fresh_target,
+            &manifest,
+            Some(RamAllocation::new(4096, 6144)),
+        )?;
         let fresh_json: Value = serde_json::from_str(&fs::read_to_string(
             fresh_dir.path().join(STANDARD_PROFILES_FILE),
         )?)?;
@@ -1437,7 +1495,10 @@ mod tests {
         assert_eq!(fresh_srv["name"], "End Realms SMP");
         assert_eq!(fresh_srv["type"], "custom");
         assert_eq!(fresh_srv["icon"], "Furnace");
-        assert_eq!(fresh_srv["javaArgs"], DEFAULT_STANDARD_JAVA_ARGS);
+        assert_eq!(
+            fresh_srv["javaArgs"],
+            apply_ram_to_java_args(None, RamAllocation::new(4096, 6144))
+        );
         assert_eq!(fresh_srv["lastVersionId"], "neoforge-21.1.268");
         assert_eq!(
             fresh_srv["gameDir"],
@@ -1517,6 +1578,20 @@ mod tests {
         assert!(updated_props.contains("minecraft.gamedir=D\\:\\\\Games\\\\.minecraft\r\n"));
         // Idempotent second call
         assert!(!select_tlauncher_version_in_properties(&props_path, "neoforge-21.1.268")?);
+        assert!(!updated_props.contains("minecraft.memory.ram2="));
+
+        // Passing RAM allocation updates minecraft.memory.ram2 while preserving CRLF and other keys
+        assert!(update_tlauncher_properties(
+            &props_path,
+            "neoforge-21.1.268",
+            Some(RamAllocation::new(4096, 6144)),
+        )?);
+        let with_ram = fs::read_to_string(&props_path)?;
+        assert!(with_ram.contains("minecraft.memory.ram2=6144\r\n"));
+        assert!(with_ram.contains("login.version.game=neoforge-21.1.268\r\n"));
+        // Subsequent call with None leaves user's/previous minecraft.memory.ram2 untouched
+        assert!(!update_tlauncher_properties(&props_path, "neoforge-21.1.268", None)?);
+        assert!(fs::read_to_string(&props_path)?.contains("minecraft.memory.ram2=6144\r\n"));
 
         // Also if separate game layout already exists (versions/neoforge-21.1.268/mods/) -> resolves to separated dir
         fs::create_dir_all(separated.join("mods"))?;
@@ -1615,6 +1690,35 @@ mod tests {
         );
         assert_eq!(discovered_with_lock[0].mode, LauncherMode::Standard);
         assert!(discovered_with_lock[0].has_existing_sync);
+
+        Ok(())
+    }
+
+    #[test]
+    fn updates_existing_prism_instance_cfg_ram_and_preserves_other_sections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let cfg_path = dir.path().join(PRISM_INSTANCE_CFG_FILE);
+        let original = "[General]\nConfigVersion=1.2\nname=MyPack\nMaxMemAlloc=2048\n[Custom]\nFoo=Bar\n";
+        fs::write(&cfg_path, original)?;
+
+        // With None, existing instance.cfg must remain untouched (no .bak written)
+        ensure_prism_instance_cfg(dir.path(), "MyPack", None)?;
+        assert_eq!(fs::read_to_string(&cfg_path)?, original);
+        assert!(!dir.path().join("instance.cfg.bak").exists());
+
+        // With Some(ram), updates [General] memory keys with .bak backup and keeps [Custom] intact
+        ensure_prism_instance_cfg(dir.path(), "MyPack", Some(RamAllocation::new(3072, 6144)))?;
+        assert_eq!(fs::read_to_string(dir.path().join("instance.cfg.bak"))?, original);
+        let updated = fs::read_to_string(&cfg_path)?;
+        assert!(updated.contains("OverrideMemory=true\n"));
+        assert!(updated.contains("MinMemAlloc=3072\n"));
+        assert!(updated.contains("MaxMemAlloc=6144\n"));
+        assert!(updated.contains("[Custom]\nFoo=Bar\n"));
+        // Verify memory keys stayed inside [General], before [Custom]
+        let custom_pos = updated.find("[Custom]").ok_or("missing [Custom]")?;
+        let min_pos = updated.find("MinMemAlloc=3072").ok_or("missing MinMemAlloc")?;
+        assert!(min_pos < custom_pos);
 
         Ok(())
     }

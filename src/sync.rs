@@ -1,3 +1,9 @@
+//! Motor de sincronización diferencial, lockfile local y descargas concurrentes atómicas.
+//!
+//! Calcula diferencias contra `.shulkersync.lock.json` (con caché `(size, mtime_secs)` salvo
+//! en modo `Reparar`), descarga en paralelo (`buffer_unordered(8)`) a `.part` verificando
+//! SHA-256/SHA-512 en vuelo y jamás borra archivos no administrados ni `preserve_files`.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +17,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{LOCKFILE_NAME, SUPPORTED_SCHEMA_VERSION};
+use crate::fs_util::{append_extension, write_atomic_async};
 use crate::manifest::{
     FileCategory, HashFormat, Manifest, ManifestError, ManifestFile, OptionalSelection,
     sanitize_relative_path,
@@ -182,48 +189,15 @@ pub async fn load_lockfile(game_dir: &Path) -> Result<Option<Lockfile>, SyncErro
 
 /// Atomically writes `<game_dir>/.shulkersync.lock.json` via `.tmp` + `rename`.
 pub async fn save_lockfile_atomic(game_dir: &Path, lockfile: &Lockfile) -> Result<(), SyncError> {
-    tokio::fs::create_dir_all(game_dir)
-        .await
-        .map_err(|source| SyncError::Io {
-            path: game_dir.to_path_buf(),
-            source,
-        })?;
-
     let path = lockfile_path(game_dir);
     let serialized = serde_json::to_vec_pretty(lockfile).map_err(|source| SyncError::Json {
         path: path.clone(),
         source,
     })?;
 
-    let tmp_path = append_extension(&path, ".tmp");
-    {
-        let mut file = tokio::fs::File::create(&tmp_path)
-            .await
-            .map_err(|source| SyncError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.write_all(&serialized)
-            .await
-            .map_err(|source| SyncError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.flush().await.map_err(|source| SyncError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.sync_all().await.map_err(|source| SyncError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    tokio::fs::rename(&tmp_path, &path)
+    write_atomic_async(&path, &serialized)
         .await
-        .map_err(|source| SyncError::Io { path, source })?;
-
-    Ok(())
+        .map_err(|(err_path, source)| SyncError::Io { path: err_path, source })
 }
 
 /// Calculates the synchronization diff against the filesystem and previous lockfile.
@@ -786,12 +760,6 @@ fn metadata_mtime_secs(meta: &std::fs::Metadata) -> u64 {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |duration| duration.as_secs())
-}
-
-fn append_extension(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
 }
 
 #[cfg(test)]

@@ -1,3 +1,8 @@
+//! Descarga desde Maven e instalación headless (`--install-client`) de NeoForge.
+//!
+//! Asegura la pre-condición `launcher_profiles.json`, aplica `CREATE_NO_WINDOW` en Windows y
+//! transmite `stdout`/`stderr` en paralelo para evitar bloqueos de buffer y alimentar los logs UI.
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -8,6 +13,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::fs_util::{append_extension, write_atomic_async};
 use crate::java::configure_background_command;
 use crate::launcher::{
     LauncherMode, ResolvedLauncherTarget, STANDARD_PROFILES_FILE, neoforge_version_id,
@@ -141,45 +147,10 @@ pub async fn ensure_launcher_profiles_exists(mc_dir: &Path) -> Result<bool, NeoF
         return Ok(false);
     }
 
-    tokio::fs::create_dir_all(mc_dir)
-        .await
-        .map_err(|source| NeoForgeError::Io {
-            path: mc_dir.to_path_buf(),
-            source,
-        })?;
-
-    let tmp_path = append_extension(&profiles_path, ".tmp");
     let minimal = json!({ "profiles": {} }).to_string();
-    {
-        let mut file =
-            tokio::fs::File::create(&tmp_path)
-                .await
-                .map_err(|source| NeoForgeError::Io {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
-        file.write_all(minimal.as_bytes())
-            .await
-            .map_err(|source| NeoForgeError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.flush().await.map_err(|source| NeoForgeError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.sync_all().await.map_err(|source| NeoForgeError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    tokio::fs::rename(&tmp_path, &profiles_path)
+    write_atomic_async(&profiles_path, minimal.as_bytes())
         .await
-        .map_err(|source| NeoForgeError::Io {
-            path: profiles_path,
-            source,
-        })?;
+        .map_err(|(path, source)| NeoForgeError::Io { path, source })?;
 
     Ok(true)
 }
@@ -443,12 +414,6 @@ fn push_tail(tail: &Arc<Mutex<VecDeque<String>>>, line: &str) {
         }
         guard.push_back(line.to_string());
     }
-}
-
-fn append_extension(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
 }
 
 #[cfg(test)]

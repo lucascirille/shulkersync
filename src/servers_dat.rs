@@ -1,8 +1,14 @@
+//! Lectura y escritura NBT sin pérdidas para pre-cargar el servidor en `servers.dat`.
+//!
+//! Preserva todos los servidores y etiquetas NBT existentes del jugador, antepone la entrada
+//! del servidor al inicio de la lista si no figuraba y respalda `servers.dat.bak`.
+
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+use crate::fs_util::write_atomic_sync;
 
 pub const SERVERS_DAT_FILE_NAME: &str = "servers.dat";
 const DEFAULT_MINECRAFT_PORT: &str = "25565";
@@ -153,32 +159,8 @@ pub fn ensure_server_in_servers_dat(
         })?;
     }
 
-    if existed {
-        let backup_path = append_extension(&path, ".bak");
-        fs::copy(&path, &backup_path).map_err(|source| ServersDatError::Io {
-            path: backup_path,
-            source,
-        })?;
-    }
-
-    let tmp_path = append_extension(&path, ".tmp");
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(|source| ServersDatError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.write_all(&encoded)
-            .map_err(|source| ServersDatError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| ServersDatError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, &path).map_err(|source| ServersDatError::Io { path, source })?;
+    write_atomic_sync(&path, &encoded, existed)
+        .map_err(|(err_path, source)| ServersDatError::Io { path: err_path, source })?;
 
     Ok(if existed {
         ServersDatOutcome::Added
@@ -215,12 +197,6 @@ fn normalize_server_address(raw: &str) -> String {
     }
 
     lower
-}
-
-fn append_extension(path: &Path, suffix: &str) -> PathBuf {
-    let mut os_str = path.as_os_str().to_os_string();
-    os_str.push(suffix);
-    PathBuf::from(os_str)
 }
 
 #[derive(Debug, Clone, PartialEq)]

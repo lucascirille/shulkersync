@@ -1,3 +1,8 @@
+//! Sistema visual e identidad de ShulkerSync (paleta End & Purpur, widgets y emblema vectorial).
+//!
+//! Centraliza colores, tipografía, tarjetas, botones, chevron vectorial (`Painter`), ícono de
+//! ventana embebido y partículas del End para facilitar mantenimiento y reutilización white-label.
+
 use egui::{
     Button, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, TextStyle, Ui, Vec2, Visuals,
@@ -494,9 +499,31 @@ pub fn draw_shulker_emblem(ui: &mut Ui, size: f32, state: EmblemState) {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+/// Decodes the embedded ShulkerSync PNG into an [`egui::IconData`] for the native OS window/taskbar.
+#[must_use]
+pub fn app_window_icon() -> Option<egui::IconData> {
+    let decoded = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = decoded.dimensions();
+    Some(egui::IconData {
+        rgba: decoded.into_raw(),
+        width,
+        height,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_window_icon_decodes_cleanly() {
+        let icon = app_window_icon().expect("embedded icon.png must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 
     #[test]
     fn palette_matches_spec_hex_values() {

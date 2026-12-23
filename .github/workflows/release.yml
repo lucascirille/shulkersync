@@ -33,22 +33,26 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: windows
             os: windows-latest
+            optional: false
             rust_targets: x86_64-pc-windows-msvc
             test_target: x86_64-pc-windows-msvc
             builds: "x86_64-pc-windows-msvc:shulkersync.exe:shulkersync-windows-x86_64.exe"
           - platform: linux
             os: ubuntu-22.04
+            optional: false
             rust_targets: x86_64-unknown-linux-gnu
             test_target: x86_64-unknown-linux-gnu
             builds: "x86_64-unknown-linux-gnu:shulkersync:shulkersync-linux-x86_64"
           - platform: macos
             os: macos-latest
+            optional: true
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             test_target: aarch64-apple-darwin
             builds: "aarch64-apple-darwin:shulkersync:shulkersync-macos-aarch64 x86_64-apple-darwin:shulkersync:shulkersync-macos-x86_64"
@@ -132,16 +136,22 @@ jobs:
           BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
           cd release-assets
-          sha256sum \
-            shulkersync-windows-x86_64.exe \
-            shulkersync-linux-x86_64 \
-            shulkersync-macos-aarch64 \
-            shulkersync-macos-x86_64 > SHA256SUMS.txt
+          # Windows and Linux are required for every release; macOS assets are included when available
+          test -f shulkersync-windows-x86_64.exe
+          test -f shulkersync-linux-x86_64
+
+          BINARIES=(shulkersync-windows-x86_64.exe shulkersync-linux-x86_64)
+          [[ -f shulkersync-macos-aarch64 ]] && BINARIES+=(shulkersync-macos-aarch64)
+          [[ -f shulkersync-macos-x86_64 ]] && BINARIES+=(shulkersync-macos-x86_64)
+
+          sha256sum "${BINARIES[@]}" > SHA256SUMS.txt
 
           WIN_SHA="$(sha256sum shulkersync-windows-x86_64.exe | awk '{print $1}')"
           LIN_SHA="$(sha256sum shulkersync-linux-x86_64 | awk '{print $1}')"
-          MAC_ARM_SHA="$(sha256sum shulkersync-macos-aarch64 | awk '{print $1}')"
-          MAC_X64_SHA="$(sha256sum shulkersync-macos-x86_64 | awk '{print $1}')"
+          MAC_ARM_SHA=""
+          MAC_X64_SHA=""
+          [[ -f shulkersync-macos-aarch64 ]] && MAC_ARM_SHA="$(sha256sum shulkersync-macos-aarch64 | awk '{print $1}')"
+          [[ -f shulkersync-macos-x86_64 ]] && MAC_X64_SHA="$(sha256sum shulkersync-macos-x86_64 | awk '{print $1}')"
 
           jq -n \
             --arg version "$VERSION" \
@@ -159,12 +169,14 @@ jobs:
               schema_version: 1,
               latest_version: $version,
               notes: $notes,
-              downloads: {
-                windows: { url: $win_url, sha256: $win_sha },
-                linux: { url: $lin_url, sha256: $lin_sha },
-                macos_arm64: { url: $mac_arm_url, sha256: $mac_arm_sha },
-                macos_x64: { url: $mac_x64_url, sha256: $mac_x64_sha }
-              }
+              downloads: (
+                {
+                  windows: { url: $win_url, sha256: $win_sha },
+                  linux: { url: $lin_url, sha256: $lin_sha }
+                }
+                + (if ($mac_arm_sha | length) > 0 then { macos_arm64: { url: $mac_arm_url, sha256: $mac_arm_sha } } else {} end)
+                + (if ($mac_x64_sha | length) > 0 then { macos_x64: { url: $mac_x64_url, sha256: $mac_x64_sha } } else {} end)
+              )
             } + (if ($min_req | length) > 0 then { min_required_version: $min_req } else {} end)' \
             > update.json
 
@@ -181,11 +193,11 @@ jobs:
           ASSETS=(
             release-assets/shulkersync-windows-x86_64.exe
             release-assets/shulkersync-linux-x86_64
-            release-assets/shulkersync-macos-aarch64
-            release-assets/shulkersync-macos-x86_64
             release-assets/SHA256SUMS.txt
             release-assets/update.json
           )
+          [[ -f release-assets/shulkersync-macos-aarch64 ]] && ASSETS+=(release-assets/shulkersync-macos-aarch64)
+          [[ -f release-assets/shulkersync-macos-x86_64 ]] && ASSETS+=(release-assets/shulkersync-macos-x86_64)
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber

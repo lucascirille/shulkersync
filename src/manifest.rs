@@ -1,3 +1,9 @@
+//! Contrato, descarga, validación estricta y selección granular del `manifest.json` remoto.
+//!
+//! Valida `schema_version`, `server.slug`, hashes hexadecimales, URLs `http(s)` y rutas
+//! relativas anti-traversal; descarta entradas `side == "server"` y encapsula [`OptionalSelection`]
+//! (GRASP: Information Expert) para categorías e ítems opcionales.
+
 use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
