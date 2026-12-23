@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::config::LOCKFILE_NAME;
 use crate::fs_util::write_atomic_sync;
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, ModloaderSpec};
 use crate::memory::{RamAllocation, apply_ram_to_java_args};
 
 pub const PRISM_PACK_FILE: &str = "mmc-pack.json";
@@ -87,14 +87,14 @@ impl fmt::Display for LauncherMode {
     }
 }
 
-/// Concrete paths and NeoForge installation policy resolved for a chosen launcher folder.
+/// Concrete paths and modloader installation policy resolved for a chosen launcher folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLauncherTarget {
     pub mode: LauncherMode,
     pub root_dir: PathBuf,
     pub mc_dir: Option<PathBuf>,
     pub game_dir: PathBuf,
-    pub install_neoforge: bool,
+    pub install_modloader: bool,
 }
 
 /// An installed launcher candidate discovered on this machine, ranked by activity and existing sync state.
@@ -696,7 +696,9 @@ pub fn resolve_launcher_target_with_default_mc(
     os_default_mc_dir: Option<PathBuf>,
 ) -> ResolvedLauncherTarget {
     let mode = mode_override.unwrap_or_else(|| detect_launcher_mode(root_dir));
-    let manifest_requires_neoforge = manifest.minecraft.neoforge_version.is_some();
+    let modloader = manifest.minecraft.modloader_spec();
+    let manifest_requires_loader = modloader.requires_installer();
+    let version_id = manifest.minecraft.launcher_version_id();
 
     match mode {
         LauncherMode::PrismInstance => {
@@ -713,24 +715,17 @@ pub fn resolve_launcher_target_with_default_mc(
                 root_dir: instance_dir,
                 mc_dir: None,
                 game_dir,
-                install_neoforge: false,
+                install_modloader: false,
             }
         }
         LauncherMode::TLauncher => {
-            let game_dir = manifest
-                .minecraft
-                .neoforge_version
-                .as_deref()
-                .map_or_else(
-                    || root_dir.to_path_buf(),
-                    |nf| suggest_tlauncher_game_dir(root_dir, nf),
-                );
+            let game_dir = suggest_tlauncher_game_dir_for_version_id(root_dir, &version_id);
             ResolvedLauncherTarget {
                 mode,
                 root_dir: root_dir.to_path_buf(),
                 mc_dir: Some(root_dir.to_path_buf()),
                 game_dir,
-                install_neoforge: manifest_requires_neoforge,
+                install_modloader: manifest_requires_loader,
             }
         }
         LauncherMode::Standard => {
@@ -740,17 +735,17 @@ pub fn resolve_launcher_target_with_default_mc(
                 root_dir: root_dir.to_path_buf(),
                 mc_dir: Some(root_dir.to_path_buf()),
                 game_dir,
-                install_neoforge: manifest_requires_neoforge,
+                install_modloader: manifest_requires_loader,
             }
         }
         LauncherMode::Generic => {
-            let install_neoforge = manifest_requires_neoforge && os_default_mc_dir.is_some();
+            let install_modloader = manifest_requires_loader && os_default_mc_dir.is_some();
             ResolvedLauncherTarget {
                 mode,
                 root_dir: root_dir.to_path_buf(),
                 mc_dir: os_default_mc_dir,
                 game_dir: root_dir.to_path_buf(),
-                install_neoforge,
+                install_modloader,
             }
         }
     }
@@ -781,7 +776,17 @@ pub fn resolve_prism_game_dir(instance_dir: &Path) -> PathBuf {
 #[must_use]
 pub fn suggest_tlauncher_game_dir(mc_dir: &Path, neoforge_version: &str) -> PathBuf {
     let props = default_tlauncher_properties_path();
-    suggest_tlauncher_game_dir_with_props(mc_dir, neoforge_version, props.as_deref())
+    suggest_tlauncher_game_dir_for_version_id_with_props(
+        mc_dir,
+        &neoforge_version_id(neoforge_version),
+        props.as_deref(),
+    )
+}
+
+#[must_use]
+pub fn suggest_tlauncher_game_dir_for_version_id(mc_dir: &Path, version_id: &str) -> PathBuf {
+    let props = default_tlauncher_properties_path();
+    suggest_tlauncher_game_dir_for_version_id_with_props(mc_dir, version_id, props.as_deref())
 }
 
 #[must_use]
@@ -790,13 +795,24 @@ pub fn suggest_tlauncher_game_dir_with_props(
     neoforge_version: &str,
     tlauncher_props: Option<&Path>,
 ) -> PathBuf {
+    suggest_tlauncher_game_dir_for_version_id_with_props(
+        mc_dir,
+        &neoforge_version_id(neoforge_version),
+        tlauncher_props,
+    )
+}
+
+#[must_use]
+pub fn suggest_tlauncher_game_dir_for_version_id_with_props(
+    mc_dir: &Path,
+    version_id: &str,
+    tlauncher_props: Option<&Path>,
+) -> PathBuf {
     if mc_dir.join(LOCKFILE_NAME).is_file() {
         return mc_dir.to_path_buf();
     }
 
-    let separated_dir = mc_dir
-        .join("versions")
-        .join(neoforge_version_id(neoforge_version));
+    let separated_dir = mc_dir.join("versions").join(version_id);
 
     let has_separated_game_layout = separated_dir.is_dir()
         && (separated_dir.join(LOCKFILE_NAME).is_file()
@@ -885,25 +901,20 @@ pub fn prepare_launcher_target(
         source,
     })?;
 
+    let modloader = manifest.minecraft.modloader_spec();
+    let version_id = manifest.minecraft.launcher_version_id();
+
     match target.mode {
         LauncherMode::PrismInstance => {
             ensure_prism_instance_cfg(&target.root_dir, &manifest.server.name, ram_allocation)?;
-            update_prism_mmc_pack(
+            update_prism_mmc_pack_for_modloader(
                 &target.root_dir,
                 &manifest.minecraft.version,
-                manifest.minecraft.neoforge_version.as_deref(),
+                &modloader,
             )?;
         }
         LauncherMode::Standard => {
             let mc_dir = target.mc_dir.as_deref().unwrap_or(&target.root_dir);
-            let version_id = manifest
-                .minecraft
-                .neoforge_version
-                .as_deref()
-                .map_or_else(
-                    || manifest.minecraft.version.clone(),
-                    neoforge_version_id,
-                );
             update_standard_launcher_profile(
                 mc_dir,
                 &manifest.server.slug,
@@ -917,14 +928,6 @@ pub fn prepare_launcher_target(
             if let Some(props_path) = default_tlauncher_properties_path()
                 && props_path.is_file()
             {
-                let version_id = manifest
-                    .minecraft
-                    .neoforge_version
-                    .as_deref()
-                    .map_or_else(
-                        || manifest.minecraft.version.clone(),
-                        neoforge_version_id,
-                    );
                 let _ = update_tlauncher_properties(&props_path, &version_id, ram_allocation);
             }
         }
@@ -1043,13 +1046,25 @@ fn upsert_ini_general_key(lines: &mut Vec<String>, key: &str, value: &str) -> bo
     }
 }
 
-/// Safely updates or inserts `net.minecraft` (and `net.neoforged` when requested by the manifest)
-/// in `mmc-pack.json` using `serde_json::Value`, preserving all other keys/components,
-/// with `.bak` backup and atomic write.
+/// Safely updates or inserts `net.minecraft` and NeoForge in `mmc-pack.json` (backwards-compatible wrapper).
 pub fn update_prism_mmc_pack(
     instance_dir: &Path,
     minecraft_version: &str,
     neoforge_version: Option<&str>,
+) -> Result<PathBuf, LauncherError> {
+    let spec = neoforge_version.map_or(ModloaderSpec::Vanilla, |v| {
+        ModloaderSpec::NeoForge(v.to_string())
+    });
+    update_prism_mmc_pack_for_modloader(instance_dir, minecraft_version, &spec)
+}
+
+/// Actualiza `net.minecraft` y el componente del modloader activo (`net.neoforged`,
+/// `net.fabricmc.fabric-loader` o `net.minecraftforge`) en `mmc-pack.json`, eliminando
+/// loaders previos incompatibles si el servidor cambió de modloader.
+pub fn update_prism_mmc_pack_for_modloader(
+    instance_dir: &Path,
+    minecraft_version: &str,
+    modloader: &ModloaderSpec,
 ) -> Result<PathBuf, LauncherError> {
     let pack_path = instance_dir.join(PRISM_PACK_FILE);
     let mut root = if pack_path.exists() {
@@ -1085,8 +1100,19 @@ pub fn update_prism_mmc_pack(
             })?;
 
     upsert_prism_component(components, "net.minecraft", minecraft_version, true)?;
-    if let Some(nf_ver) = neoforge_version {
-        upsert_prism_component(components, "net.neoforged", nf_ver, false)?;
+
+    // Limpia cualquier otro modloader previo para evitar conflictos si el servidor cambió de loader.
+    let active_uid = modloader.prism_component_uid();
+    components.retain(|item| {
+        let uid = item.get("uid").and_then(Value::as_str);
+        match uid {
+            Some(u) if ModloaderSpec::ALL_PRISM_LOADER_UIDS.contains(&u) => Some(u) == active_uid,
+            _ => true,
+        }
+    });
+
+    if let (Some(uid), Some(ver)) = (active_uid, modloader.version()) {
+        upsert_prism_component(components, uid, ver, false)?;
     }
 
     backup_and_write_json_atomic(&pack_path, &root)?;
@@ -1271,9 +1297,12 @@ mod tests {
             minecraft: MinecraftInfo {
                 version: "1.21.1".to_string(),
                 required_java: 21,
+                modloader: Some(crate::manifest::ModloaderKind::NeoForge),
+                modloader_version: Some("21.1.268".to_string()),
                 neoforge_version: Some("21.1.268".to_string()),
             },
             preserve_files: vec![],
+            optional_groups: vec![],
             files: vec![],
         }
     }
@@ -1339,7 +1368,7 @@ mod tests {
         // Neither minecraft/ nor .minecraft/ exists yet -> resolves to <root>/minecraft and creates it on prepare
         let target = resolve_launcher_target(root, None, &manifest);
         assert_eq!(target.mode, LauncherMode::PrismInstance);
-        assert!(!target.install_neoforge);
+        assert!(!target.install_modloader);
         assert_eq!(target.game_dir, root.join("minecraft"));
 
         prepare_launcher_target(&target, &manifest, None)?;
@@ -1447,7 +1476,7 @@ mod tests {
 
         let target = resolve_launcher_target(mc_dir, None, &manifest);
         assert_eq!(target.mode, LauncherMode::Standard);
-        assert!(target.install_neoforge);
+        assert!(target.install_modloader);
         assert_eq!(target.game_dir, mc_dir.join("instances").join("end-realms"));
 
         // When ram_allocation is None, user's custom javaArgs (-Xmx6G) is left untouched
@@ -1616,7 +1645,7 @@ mod tests {
             Some(default_mc.path().to_path_buf()),
         );
         assert_eq!(target_with_nf.mode, LauncherMode::Generic);
-        assert!(target_with_nf.install_neoforge);
+        assert!(target_with_nf.install_modloader);
         assert_eq!(target_with_nf.mc_dir.as_deref(), Some(default_mc.path()));
 
         // Manual override forces Generic even if launcher_profiles.json exists
@@ -1720,6 +1749,33 @@ mod tests {
         let min_pos = updated.find("MinMemAlloc=3072").ok_or("missing MinMemAlloc")?;
         assert!(min_pos < custom_pos);
 
+        Ok(())
+    }
+
+    #[test]
+    fn prism_mmc_pack_switches_modloader_removing_old_loader_uid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        update_prism_mmc_pack_for_modloader(
+            dir.path(),
+            "1.21.1",
+            &ModloaderSpec::NeoForge("21.1.268".to_string()),
+        )?;
+        update_prism_mmc_pack_for_modloader(
+            dir.path(),
+            "1.21.1",
+            &ModloaderSpec::Fabric("0.16.10".to_string()),
+        )?;
+
+        let updated: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join(PRISM_PACK_FILE))?)?;
+        let comps = updated["components"].as_array().ok_or("components")?;
+        assert!(!comps.iter().any(|c| c["uid"] == "net.neoforged"));
+        assert!(
+            comps
+                .iter()
+                .any(|c| c["uid"] == "net.fabricmc.fabric-loader" && c["version"] == "0.16.10")
+        );
         Ok(())
     }
 }

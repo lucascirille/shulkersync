@@ -15,15 +15,17 @@ use egui::{
 use tokio::sync::mpsc;
 
 use crate::config::{APP_NAME, AppPaths, UserPreferences, save_preferences};
+use crate::diagnostics::UploadedDiagnostic;
 use crate::launcher::{
     DetectedLauncher, LauncherMode, default_minecraft_dir, detect_launcher_mode,
     discover_installed_launchers, is_prism_root_dir,
 };
-use crate::manifest::{FileCategory, OptionalSelection};
+use crate::manifest::{FileCategory, ModloaderSpec, OptionalGroup, OptionalSelection};
 use crate::memory::{
     MIN_MAX_RAM_MB, MIN_SELECTABLE_RAM_MB, RAM_STEP_MB, RamAllocation, SystemMemoryInfo,
     format_gb_label,
 };
+use crate::ping::ServerStatus;
 use crate::updater::is_self_update_managed_externally;
 use crate::ui::theme::{
     CHORUS_AMBER, CONTROL_RADIUS, DRAGON_ROSE, END_PEARL, END_VOID, ENDER_EMERALD, EmblemState,
@@ -54,6 +56,7 @@ pub struct OptionalFileItem {
     pub category: FileCategory,
     pub kind_label: &'static str,
     pub size: u64,
+    pub groups: Vec<String>,
 }
 
 /// Summary of the remote server manifest sent from the async worker to the UI.
@@ -62,9 +65,10 @@ pub struct PackSummary {
     pub server_name: String,
     pub server_slug: String,
     pub minecraft_version: String,
-    pub neoforge_version: Option<String>,
+    pub modloader: ModloaderSpec,
     pub required_java: u32,
     pub available_optional_categories: Vec<FileCategory>,
+    pub optional_groups: Vec<OptionalGroup>,
     pub optional_files: Vec<OptionalFileItem>,
     pub pending_changes: Option<usize>,
     pub has_existing_install: bool,
@@ -85,6 +89,10 @@ pub enum UiCommand {
         ram_allocation: Option<RamAllocation>,
         repair: bool,
     },
+    RunDiagnostics {
+        path: PathBuf,
+        mode: LauncherMode,
+    },
     ApplySelfUpdate,
 }
 
@@ -97,6 +105,9 @@ pub enum WorkerEvent {
     Warning(String),
     UpdateAvailable(UpdateInfo),
     PackSummary(PackSummary),
+    ServerStatus(ServerStatus),
+    DiagnosticUploaded(UploadedDiagnostic),
+    DiagnosticError(String),
     Done {
         downloaded: usize,
         deleted: usize,
@@ -129,8 +140,14 @@ pub struct ShulkerSyncApp {
     selected_ram: RamAllocation,
 
     pack_summary: Option<PackSummary>,
+    server_status: Option<ServerStatus>,
     update_available: Option<UpdateInfo>,
     self_update_externally_managed: bool,
+    diagnostics_busy: bool,
+    diagnostic_result: Option<UploadedDiagnostic>,
+    diagnostic_error: Option<String>,
+    diagnostic_copied: bool,
+    pending_copy_url: Option<String>,
 
     status_text: String,
     progress: f32,
@@ -246,8 +263,14 @@ impl ShulkerSyncApp {
             manage_launcher_ram,
             selected_ram,
             pack_summary: None,
+            server_status: None,
             update_available: None,
             self_update_externally_managed: is_self_update_managed_externally(),
+            diagnostics_busy: false,
+            diagnostic_result: None,
+            diagnostic_error: None,
+            diagnostic_copied: false,
+            pending_copy_url: None,
             status_text: initial_status,
             progress: 0.0,
             is_busy: false,
@@ -358,6 +381,27 @@ impl ShulkerSyncApp {
                     self.status_text = "Manifiesto listo. Elegí una carpeta de destino".to_string();
                 }
                 self.pack_summary = Some(summary);
+            }
+            WorkerEvent::ServerStatus(status) => {
+                self.server_status = Some(status);
+            }
+            WorkerEvent::DiagnosticUploaded(diag) => {
+                self.diagnostics_busy = false;
+                self.diagnostic_error = None;
+                self.diagnostic_copied = true;
+                self.pending_copy_url = Some(diag.url.clone());
+                self.push_log(format!(
+                    "Diagnóstico ({}) subido a mclo.gs: {}",
+                    diag.source_name, diag.url
+                ));
+                self.diagnostic_result = Some(diag);
+            }
+            WorkerEvent::DiagnosticError(message) => {
+                self.diagnostics_busy = false;
+                self.diagnostic_copied = false;
+                self.diagnostic_result = None;
+                self.diagnostic_error = Some(message.clone());
+                self.push_log(format!("[DIAG] {message}"));
             }
             WorkerEvent::Done {
                 downloaded,
@@ -485,6 +529,24 @@ impl ShulkerSyncApp {
         });
     }
 
+    pub fn trigger_diagnostics(&mut self) {
+        if self.diagnostics_busy {
+            return;
+        }
+        let Some(path) = self.target_dir.clone() else {
+            self.diagnostic_error = Some("Elegí primero una carpeta de destino".to_string());
+            return;
+        };
+        self.diagnostics_busy = true;
+        self.diagnostic_error = None;
+        self.diagnostic_result = None;
+        self.diagnostic_copied = false;
+        let _ = self.cmd_tx.send(UiCommand::RunDiagnostics {
+            path,
+            mode: self.effective_mode(),
+        });
+    }
+
     pub fn trigger_self_update(&mut self) {
         if self.is_busy {
             return;
@@ -517,6 +579,10 @@ impl ShulkerSyncApp {
     }
 
     fn render_contents(&mut self, ui: &mut Ui) {
+        if let Some(url) = self.pending_copy_url.take() {
+            ui.ctx().copy_text(url);
+        }
+
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -625,11 +691,36 @@ impl ShulkerSyncApp {
                         ui.label(RichText::new(title).heading().strong().color(END_PEARL));
 
                         if let Some(summary) = &self.pack_summary {
-                            let pill = match &summary.neoforge_version {
-                                Some(nf) => format!("MC {} · NeoForge {}", summary.minecraft_version, nf),
-                                None => format!("MC {}", summary.minecraft_version),
-                            };
+                            let pill = summary
+                                .modloader
+                                .display_badge(&summary.minecraft_version);
                             pill_badge(ui, &pill, SHULKER_VIOLET_HOVER);
+                        }
+
+                        if let Some(status) = &self.server_status {
+                            match status {
+                                ServerStatus::Online {
+                                    online_players,
+                                    max_players,
+                                    latency_ms,
+                                    version_name,
+                                } => {
+                                    let text = format!(
+                                        "Online · {online_players}/{max_players} · {latency_ms} ms"
+                                    );
+                                    let resp = ui
+                                        .scope(|ui| pill_badge(ui, &text, ENDER_EMERALD))
+                                        .response;
+                                    if let Some(ver) = version_name {
+                                        resp.on_hover_text(format!("Servidor activo ({ver})"));
+                                    }
+                                }
+                                ServerStatus::Offline { reason } => {
+                                    ui.scope(|ui| pill_badge(ui, "Offline", DRAGON_ROSE))
+                                        .response
+                                        .on_hover_text(format!("Servidor inaccesible: {reason}"));
+                                }
+                            }
                         }
                     });
 
@@ -1019,10 +1110,17 @@ impl ShulkerSyncApp {
     }
 
     fn render_recommended_card(&mut self, ui: &mut Ui) {
-        let Some((available, all_optional_files)) = self.pack_summary.as_ref().and_then(|s| {
-            (!s.available_optional_categories.is_empty())
-                .then(|| (s.available_optional_categories.clone(), s.optional_files.clone()))
-        }) else {
+        let Some((available, optional_groups, all_optional_files)) =
+            self.pack_summary.as_ref().and_then(|s| {
+                (!s.available_optional_categories.is_empty()).then(|| {
+                    (
+                        s.available_optional_categories.clone(),
+                        s.optional_groups.clone(),
+                        s.optional_files.clone(),
+                    )
+                })
+            })
+        else {
             return;
         };
 
@@ -1042,6 +1140,48 @@ impl ShulkerSyncApp {
                 .small()
                 .color(PURPUR_MIST),
             );
+
+            if !optional_groups.is_empty() {
+                ui.add_space(6.0);
+                let opt_tuples: Vec<(&str, FileCategory, &[String])> = all_optional_files
+                    .iter()
+                    .map(|f| (f.path.as_str(), f.category, f.groups.as_slice()))
+                    .collect();
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Perfiles rápidos:")
+                            .small()
+                            .color(PURPUR_MIST),
+                    );
+                    for group in &optional_groups {
+                        let is_active = self
+                            .optional_selection
+                            .matches_group(group, opt_tuples.iter().copied());
+                        let (fill, stroke_color, text_color) = if is_active {
+                            (SHULKER_VIOLET, SHULKER_VIOLET_HOVER, END_PEARL)
+                        } else {
+                            (PURPUR_ELEVATED, SHULKER_SHELL, END_PEARL)
+                        };
+                        let mut btn = ui.add_enabled(
+                            !self.is_busy,
+                            Button::new(RichText::new(&group.name).small().strong().color(text_color))
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0, stroke_color))
+                                .corner_radius(CornerRadius::same(10)),
+                        );
+                        if !group.description.trim().is_empty() {
+                            btn = btn.on_hover_text(&group.description);
+                        }
+                        if btn.clicked() {
+                            self.optional_selection
+                                .apply_group(group, opt_tuples.iter().copied());
+                            changed = true;
+                        }
+                    }
+                });
+            }
+
             ui.add_space(6.0);
 
             for category in available {
@@ -1348,6 +1488,83 @@ impl ShulkerSyncApp {
             ui.add_space(8.0);
             shulker_progress_bar(ui, self.progress, self.is_busy);
 
+            if let Some(diag) = self.diagnostic_result.clone() {
+                ui.add_space(8.0);
+                let mut clear_diag = false;
+                banner_frame(ENDER_EMERALD).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Diagnóstico subido ({}):", diag.source_name))
+                                .small()
+                                .strong()
+                                .color(END_PEARL),
+                        );
+                        ui.hyperlink(&diag.url);
+                        if ui
+                            .small_button(RichText::new("Copiar enlace").color(END_PEARL))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(diag.url.clone());
+                            self.diagnostic_copied = true;
+                        }
+                        if self.diagnostic_copied {
+                            ui.label(RichText::new("(copiado)").small().color(ENDER_EMERALD));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                                .clicked()
+                            {
+                                clear_diag = true;
+                            }
+                        });
+                    });
+                    if !diag.untracked_mods.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Se detectaron {} mod(s) externos en mods/: {}",
+                                diag.untracked_mods.len(),
+                                diag.untracked_mods
+                                    .iter()
+                                    .take(5)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ))
+                            .small()
+                            .color(CHORUS_AMBER),
+                        );
+                    }
+                });
+                if clear_diag {
+                    self.diagnostic_result = None;
+                    self.diagnostic_copied = false;
+                }
+            } else if let Some(diag_err) = self.diagnostic_error.clone() {
+                ui.add_space(8.0);
+                let mut clear_err = false;
+                banner_frame(CHORUS_AMBER).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Diagnóstico: {diag_err}"))
+                                .small()
+                                .color(CHORUS_AMBER),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                                .clicked()
+                            {
+                                clear_err = true;
+                            }
+                        });
+                    });
+                });
+                if clear_err {
+                    self.diagnostic_error = None;
+                }
+            }
+
             ui.add_space(10.0);
 
             let toggle_text = if self.show_technical_section {
@@ -1377,6 +1594,29 @@ impl ShulkerSyncApp {
                 if toggle_logs {
                     self.show_technical_section = !self.show_technical_section;
                 }
+
+                ui.add_space(8.0);
+                let diag_label = if self.diagnostics_busy {
+                    "Subiendo diagnóstico..."
+                } else {
+                    "Diagnóstico (mclo.gs)"
+                };
+                if ui
+                    .add_enabled(
+                        !self.diagnostics_busy && self.target_dir.is_some(),
+                        Button::new(RichText::new(diag_label).small().color(END_PEARL))
+                            .fill(PURPUR_ELEVATED)
+                            .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                            .corner_radius(CornerRadius::same(6)),
+                    )
+                    .on_hover_text(
+                        "Analiza la instancia y sube el último crash report o latest.log a mclo.gs",
+                    )
+                    .clicked()
+                {
+                    self.trigger_diagnostics();
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION")))
@@ -1529,11 +1769,33 @@ mod tests {
             server_name: "End Realms".to_string(),
             server_slug: "end-realms".to_string(),
             minecraft_version: "1.21.1".to_string(),
-            neoforge_version: Some("21.1.268".to_string()),
+            modloader: ModloaderSpec::NeoForge("21.1.268".to_string()),
             required_java: 21,
             available_optional_categories: vec![
                 FileCategory::ClientMod,
                 FileCategory::ClientVisuals,
+            ],
+            optional_groups: vec![
+                OptionalGroup {
+                    id: "mas-fps".to_string(),
+                    name: "Más FPS".to_string(),
+                    description: "Prioriza fluidez y rendimiento".to_string(),
+                    include_categories: vec![FileCategory::ClientMod, FileCategory::ClientConfig],
+                    include_files: vec![],
+                    exclude_files: vec![],
+                },
+                OptionalGroup {
+                    id: "mas-realismo".to_string(),
+                    name: "Más realismo".to_string(),
+                    description: "Activa mejoras visuales y animaciones".to_string(),
+                    include_categories: vec![
+                        FileCategory::ClientMod,
+                        FileCategory::ClientVisuals,
+                        FileCategory::ClientConfig,
+                    ],
+                    include_files: vec![],
+                    exclude_files: vec![],
+                },
             ],
             optional_files: vec![
                 OptionalFileItem {
@@ -1543,6 +1805,7 @@ mod tests {
                     category: FileCategory::ClientMod,
                     kind_label: "Mod",
                     size: 910_200,
+                    groups: vec![],
                 },
                 OptionalFileItem {
                     path: "resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string(),
@@ -1551,6 +1814,7 @@ mod tests {
                     category: FileCategory::ClientVisuals,
                     kind_label: "Resourcepack",
                     size: 2_048_000,
+                    groups: vec![],
                 },
             ],
             pending_changes: Some(3),
@@ -1708,11 +1972,33 @@ mod tests {
             server_name: "End Realms".to_string(),
             server_slug: "end-realms".to_string(),
             minecraft_version: "1.21.1".to_string(),
-            neoforge_version: Some("21.1.268".to_string()),
+            modloader: ModloaderSpec::NeoForge("21.1.268".to_string()),
             required_java: 21,
             available_optional_categories: vec![
                 FileCategory::ClientMod,
                 FileCategory::ClientVisuals,
+            ],
+            optional_groups: vec![
+                OptionalGroup {
+                    id: "mas-fps".to_string(),
+                    name: "Más FPS".to_string(),
+                    description: "Prioriza fluidez y rendimiento".to_string(),
+                    include_categories: vec![FileCategory::ClientMod, FileCategory::ClientConfig],
+                    include_files: vec![],
+                    exclude_files: vec![],
+                },
+                OptionalGroup {
+                    id: "mas-realismo".to_string(),
+                    name: "Más realismo".to_string(),
+                    description: "Activa mejoras visuales y animaciones".to_string(),
+                    include_categories: vec![
+                        FileCategory::ClientMod,
+                        FileCategory::ClientVisuals,
+                        FileCategory::ClientConfig,
+                    ],
+                    include_files: vec![],
+                    exclude_files: vec![],
+                },
             ],
             optional_files: vec![
                 OptionalFileItem {
@@ -1722,6 +2008,7 @@ mod tests {
                     category: FileCategory::ClientMod,
                     kind_label: "Mod",
                     size: 910_200,
+                    groups: vec![],
                 },
                 OptionalFileItem {
                     path: "resourcepacks/FreshAnimations_v1.11.2_1.20+.zip".to_string(),
@@ -1730,10 +2017,23 @@ mod tests {
                     category: FileCategory::ClientVisuals,
                     kind_label: "Resourcepack",
                     size: 2_048_000,
+                    groups: vec![],
                 },
             ],
             pending_changes: Some(2),
             has_existing_install: true,
+        }))?;
+        event_tx.send(WorkerEvent::ServerStatus(ServerStatus::Online {
+            online_players: 4,
+            max_players: 20,
+            latency_ms: 42,
+            version_name: Some("NeoForge 1.21.1".to_string()),
+        }))?;
+        event_tx.send(WorkerEvent::DiagnosticUploaded(UploadedDiagnostic {
+            source_name: "logs/latest.log".to_string(),
+            url: "https://mclo.gs/test123".to_string(),
+            untracked_mods: vec!["extra.jar".to_string()],
+            findings: vec![],
         }))?;
         event_tx.send(WorkerEvent::Log("Test log entry".to_string()))?;
         app.drain_events();

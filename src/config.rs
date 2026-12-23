@@ -25,8 +25,11 @@ pub const DEFAULT_MANIFEST_URL: &str = "https://losdolobu.duckdns.org/manifest.j
 pub const DEFAULT_UPDATE_URL: &str =
     "https://github.com/lucascirille/shulkersync/releases/latest/download/update.json";
 
-/// Intervalo en segundos para comprobar automáticamente si el servidor publicó cambios en `manifest.json` (5 minutos).
-pub const MANIFEST_POLL_INTERVAL_SECS: u64 = 300;
+/// Intervalo en segundos para comprobar automáticamente si el servidor publicó cambios en `manifest.json` (60 segundos).
+pub const MANIFEST_POLL_INTERVAL_SECS: u64 = 60;
+
+/// Intervalo en segundos para refrescar el estado en vivo del servidor (jugadores online y latencia).
+pub const SERVER_PING_INTERVAL_SECS: u64 = 30;
 
 /// Optional fallback manifest URL used when `SHULKERSYNC_MANIFEST_URL` is not set at build time.
 /// Fork/white-label builds can set a default URL here or pass `SHULKERSYNC_MANIFEST_URL` at compile time.

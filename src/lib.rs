@@ -5,13 +5,16 @@
 //! exclusivamente mediante canales `mpsc` desde `main.rs`.
 
 pub mod config;
+pub mod diagnostics;
 pub mod fs_util;
 pub mod java;
 pub mod launcher;
 pub mod manifest;
 pub mod memory;
+pub mod modloader;
 pub mod neoforge;
 pub mod options_txt;
+pub mod ping;
 pub mod servers_dat;
 pub mod sync;
 pub mod ui;

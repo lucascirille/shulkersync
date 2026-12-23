@@ -284,9 +284,9 @@ Orden estricto de detección automática sobre la ruta elegida por el usuario (c
 ## 7. Roadmap / Posteriores Iteraciones (NO implementar en el MVP)
 
 ### Iteración 2 — Diferenciales frente a mods in-game (como AutoModpack)
-1. **Auto-ajuste de RAM y flags JVM (`sysinfo`):** Detectar RAM física, calcular asignación segura con slider en UI y escribir `javaArgs` / `instance.cfg`.
-2. **Estado en vivo y Changelog (`ping.rs`):** Ping TCP nativo (Minecraft Server List Ping) mostrando estado online, jugadores y latencia, más changelog visual del manifiesto.
-3. **Diagnóstico en 1 clic (`diagnostics.rs`):** Detección de conflictos y subida automática del último crash report o `latest.log` a `mclo.gs`.
+1. **Auto-ajuste de RAM y flags JVM (`sysinfo`):** Detectar RAM física, calcular asignación segura con slider en UI y escribir `javaArgs` / `instance.cfg` / `tlauncher-2.0.properties` (opcional, sin tocar el launcher si el usuario lo desactiva).
+2. **Estado en vivo del servidor (`ping.rs`):** Ping TCP nativo (Minecraft Server List Ping) mostrando estado online, jugadores conectados y latencia en el header.
+3. **Diagnóstico en 1 clic (`diagnostics.rs`):** Detección básica de conflictos y subida automática del último crash report o `latest.log` a `mclo.gs`.
 4. **Pre-carga de `servers.dat` (NBT):** Inyectar dirección y nombre del servidor automáticamente al principio de la lista de servidores.
 
 ### Iteración 3 — Ecosistema Universal

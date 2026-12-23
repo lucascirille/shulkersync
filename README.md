@@ -8,10 +8,11 @@ Empaqueta y despliega el entorno exacto de tu servidor (Java, NeoForge, mods, co
 
 - **Agnóstico al servidor:** consume un único `manifest.json` remoto por HTTP/HTTPS (configurable en build-time vía `SHULKERSYNC_MANIFEST_URL` o en tiempo de ejecución vía `--manifest-url <URL>`).
 - **Detección inteligente multi-launcher:** soporta **Launcher Oficial**, **Prism Launcher / MultiMC**, **TLauncher** y **Carpeta Genérica**, priorizando el launcher realmente activo y permitiendo resolver conflictos en un único selector.
-- **Bootstrap automático de Java y NeoForge:** verifica Java en el sistema o descarga un JRE portable de Adoptium Temurin en caché, e instala NeoForge automáticamente cuando el manifiesto lo requiere (o configura `mmc-pack.json` en Prism).
+- **Bootstrap automático de Java y Modloaders:** verifica Java en el sistema o descarga un JRE portable de Adoptium Temurin en caché, e instala **NeoForge**, **Fabric**, **Forge** o **Vanilla** según lo que indique `manifest.json` (y configura `mmc-pack.json` en Prism).
 - **Ajuste opcional de RAM:** detecta la RAM física del equipo y sugiere mínima/máxima recomendadas con sliders ajustables (o permite desactivarlo para que ShulkerSync no toque la memoria configurada en tu launcher).
+- **Estado en vivo y diagnóstico en 1 clic:** muestra en el encabezado si el servidor está online, jugadores conectados y latencia (ping TCP cada 30 s), y permite subir el último crash report o `latest.log` a `mclo.gs` con un clic copiando el enlace al portapapeles.
 - **Sincronización diferencial segura:** descargas concurrentes atómicas (`.part` + verificación SHA-256/SHA-512), preservación de configuraciones personales (`preserve_files`), borrado exclusivo de archivos trackeados vía `.shulkersync.lock.json` y botón **Reparar**.
-- **Extras opcionales granulares:** desplegables para **Mods recomendados** y **Mejoras visuales recomendadas** con descripción corta por ítem y selección individual o total, más auto-activación de resourcepacks en `options.txt` y pre-carga del servidor en `servers.dat`.
+- **Extras opcionales granulares y perfiles rápidos:** desplegables para **Mods recomendados** y **Mejoras visuales recomendadas** con descripción corta por ítem, presets escalables opcionales (ej. *Más FPS* / *Más realismo*) y auto-activación de resourcepacks en `options.txt` + pre-carga de `servers.dat`.
 - **Auto-actualización verificada:** chequeo SemVer contra `update.json` (con soporte de versiones mínimas obligatorias) y validación SHA-256 antes de reemplazar el binario.
 
 ---
@@ -25,10 +26,13 @@ Descargá el ejecutable correspondiente a tu sistema operativo desde la sección
 2. Si aparece **Windows SmartScreen** (*"Windows protegió su PC"* — normal en binarios gratuitos sin certificado comercial), hacé clic en **Más información → Ejecutar de todas formas**.
 3. Si usás el **Launcher Oficial**, cerralo antes de pulsar **Instalar** para que no sobrescriba el perfil al cerrarse.
 
-### Linux (`shulkersync-linux-x86_64`)
+### Linux (`shulkersync-linux-x86_64` o `shulkersync-linux-x86_64.AppImage`)
 ```bash
 chmod +x shulkersync-linux-x86_64
 ./shulkersync-linux-x86_64
+# o usando el AppImage (con ícono y lanzador de escritorio incluidos):
+chmod +x shulkersync-linux-x86_64.AppImage
+./shulkersync-linux-x86_64.AppImage
 ```
 
 ### NixOS / Nix Flakes

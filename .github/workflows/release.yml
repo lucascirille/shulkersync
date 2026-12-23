@@ -96,6 +96,42 @@ jobs:
           done
           ls -lh dist/
 
+      - name: Package Linux AppImage
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf AppDir
+          mkdir -p AppDir/usr/bin
+          cp dist/shulkersync-linux-x86_64 AppDir/usr/bin/shulkersync
+          chmod +x AppDir/usr/bin/shulkersync
+          cp assets/icon.png AppDir/shulkersync.png
+          cat > AppDir/shulkersync.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=ShulkerSync
+          GenericName=Minecraft Modpack Synchronizer
+          Comment=Instalador y sincronizador universal de mods de Minecraft
+          Exec=shulkersync
+          Icon=shulkersync
+          Terminal=false
+          Categories=Game;
+          StartupWMClass=shulkersync
+          EOF
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/shulkersync" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          curl -fsSL -o appimagetool.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir dist/shulkersync-linux-x86_64.AppImage
+          chmod +x dist/shulkersync-linux-x86_64.AppImage
+          ls -lh dist/
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -228,6 +264,9 @@ jobs:
           test -f shulkersync-linux-x86_64
 
           BINARIES=(shulkersync-windows-x86_64.exe shulkersync-linux-x86_64)
+          if [[ -f shulkersync-linux-x86_64.AppImage ]]; then
+            BINARIES+=(shulkersync-linux-x86_64.AppImage)
+          fi
           if [[ -f shulkersync-macos-aarch64 ]]; then
             BINARIES+=(shulkersync-macos-aarch64)
           fi
@@ -291,6 +330,9 @@ jobs:
             release-assets/SHA256SUMS.txt
             release-assets/update.json
           )
+          if [[ -f release-assets/shulkersync-linux-x86_64.AppImage ]]; then
+            ASSETS+=(release-assets/shulkersync-linux-x86_64.AppImage)
+          fi
           if [[ -f release-assets/shulkersync-macos-aarch64 ]]; then
             ASSETS+=(release-assets/shulkersync-macos-aarch64)
           fi

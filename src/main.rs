@@ -17,22 +17,25 @@ use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
 use shulkersync::config::{
-    APP_NAME, AppPaths, MANIFEST_POLL_INTERVAL_SECS, load_preferences, update_url,
+    APP_NAME, AppPaths, MANIFEST_POLL_INTERVAL_SECS, SERVER_PING_INTERVAL_SECS, load_preferences,
+    update_url,
 };
+use shulkersync::diagnostics::{DiagnosticContext, collect_and_upload_diagnostics};
 use shulkersync::java::ensure_java;
 use shulkersync::launcher::{
     LauncherMode, ResolvedLauncherTarget, check_tlauncher_untracked_mods_warning,
-    prepare_launcher_target, resolve_launcher_target,
+    prepare_launcher_target, resolve_launcher_target, resolve_prism_game_dir,
 };
 use shulkersync::manifest::{
     Manifest, OptionalSelection, build_http_client, fetch_manifest, validate_http_url,
 };
 use shulkersync::memory::{RamAllocation, format_gb_label};
-use shulkersync::neoforge::{
-    NeoForgeInstallOutcome, NeoForgeInstallRequest, ensure_neoforge_installed,
-    should_install_neoforge,
+use shulkersync::modloader::{
+    ModloaderInstallOutcome, ModloaderInstallRequest, ensure_modloader_installed,
+    should_install_modloader,
 };
 use shulkersync::options_txt::{OptionsTxtOutcome, sync_resource_packs_in_options_txt};
+use shulkersync::ping::{DEFAULT_PING_TIMEOUT, check_server_status};
 use shulkersync::servers_dat::{ServersDatOutcome, ensure_server_in_servers_dat};
 use shulkersync::sync::{
     Lockfile, SyncOptions, SyncProgress, SyncReport, load_lockfile, plan_sync_with_selection,
@@ -277,6 +280,7 @@ impl WorkerState {
                 category: file.category,
                 kind_label: file.file_kind_label(),
                 size: file.size,
+                groups: file.groups.clone(),
             })
             .collect();
 
@@ -284,9 +288,10 @@ impl WorkerState {
             server_name: manifest.server.name.clone(),
             server_slug: manifest.server.slug.clone(),
             minecraft_version: manifest.minecraft.version.clone(),
-            neoforge_version: manifest.minecraft.neoforge_version.clone(),
+            modloader: manifest.minecraft.modloader_spec(),
             required_java: manifest.minecraft.required_java,
             available_optional_categories: manifest.available_optional_categories(),
+            optional_groups: manifest.optional_groups.clone(),
             optional_files,
             pending_changes,
             has_existing_install,
@@ -317,6 +322,10 @@ impl WorkerState {
         let summary = self.compute_pack_summary(&manifest, &ctx, true).await;
         self.last_summary = Some(summary.clone());
         self.emit(WorkerEvent::PackSummary(summary));
+
+        if let Some(address) = manifest.server.address.clone() {
+            self.spawn_server_ping(address);
+        }
     }
 
     async fn handle_background_poll(&mut self) {
@@ -329,6 +338,10 @@ impl WorkerState {
             return;
         };
 
+        if let Some(address) = manifest.server.address.clone() {
+            self.spawn_server_ping(address);
+        }
+
         let summary = self.compute_pack_summary(&manifest, &ctx, false).await;
         let manifest_changed = prev_manifest.as_ref() != Some(&manifest);
         let summary_changed = self.last_summary.as_ref() != Some(&summary);
@@ -339,6 +352,54 @@ impl WorkerState {
                 "Actualización detectada automáticamente en el servidor.".to_string(),
             ));
             self.emit(WorkerEvent::PackSummary(summary));
+        }
+    }
+
+    /// Ejecuta el ping SLP en una tarea independiente para nunca bloquear el ciclo del worker.
+    fn spawn_server_ping(&self, address: String) {
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        tokio::spawn(async move {
+            let status = check_server_status(&address, DEFAULT_PING_TIMEOUT).await;
+            let _ = tx.send(WorkerEvent::ServerStatus(status));
+            ctx.request_repaint();
+        });
+    }
+
+    async fn handle_run_diagnostics(&self, path: PathBuf, mode: LauncherMode) {
+        let game_dir = if let Some(manifest) = &self.cached_manifest {
+            resolve_launcher_target(&path, Some(mode), manifest).game_dir
+        } else if mode == LauncherMode::PrismInstance {
+            resolve_prism_game_dir(&path)
+        } else {
+            path
+        };
+
+        let diag_ctx = DiagnosticContext {
+            launcher_mode: mode,
+            server_name: self
+                .cached_manifest
+                .as_ref()
+                .map(|m| m.server.name.clone()),
+            version_badge: self.cached_manifest.as_ref().map(|m| {
+                m.minecraft
+                    .modloader_spec()
+                    .display_badge(&m.minecraft.version)
+            }),
+        };
+
+        self.emit(WorkerEvent::Log(format!(
+            "Recopilando diagnóstico desde {}...",
+            game_dir.display()
+        )));
+
+        match collect_and_upload_diagnostics(&self.client, &game_dir, &diag_ctx).await {
+            Ok(uploaded) => {
+                self.emit(WorkerEvent::DiagnosticUploaded(uploaded));
+            }
+            Err(err) => {
+                self.emit(WorkerEvent::DiagnosticError(err.to_string()));
+            }
         }
     }
 
@@ -476,10 +537,10 @@ impl WorkerState {
             self.emit(WorkerEvent::Warning(warning));
         }
 
-        // Java + NeoForge se ejecuta ANTES de escribir perfiles para evitar que el instalador
+        // Java + Modloader se ejecuta ANTES de escribir perfiles para evitar que el instalador
         // sobrescriba `launcher_profiles.json` o deje su perfil por defecto encima del nuestro.
         if let Err(err) = self
-            .run_neoforge_bootstrap(&manifest, &resolved, previous_lockfile.as_ref(), repair)
+            .run_modloader_bootstrap(&manifest, &resolved, previous_lockfile.as_ref(), repair)
             .await
         {
             self.emit(WorkerEvent::Error(err));
@@ -569,22 +630,26 @@ impl WorkerState {
         }
     }
 
-    async fn run_neoforge_bootstrap(
+    async fn run_modloader_bootstrap(
         &self,
         manifest: &Manifest,
         resolved: &ResolvedLauncherTarget,
         previous_lockfile: Option<&Lockfile>,
         repair: bool,
     ) -> Result<(), String> {
-        let Some(neoforge_version) = manifest.minecraft.neoforge_version.as_deref() else {
-            return Ok(());
-        };
-        if !should_install_neoforge(resolved, Some(neoforge_version), previous_lockfile, repair) {
+        let modloader = manifest.minecraft.modloader_spec();
+        if !should_install_modloader(
+            resolved,
+            &manifest.minecraft.version,
+            &modloader,
+            previous_lockfile,
+            repair,
+        ) {
             return Ok(());
         }
 
         let app_paths = self.paths.clone().ok_or_else(|| {
-            "No se pudo determinar la carpeta de caché del sistema para Java/NeoForge.".to_string()
+            "No se pudo determinar la carpeta de caché del sistema para Java/modloader.".to_string()
         })?;
 
         self.emit(WorkerEvent::Status(format!(
@@ -607,36 +672,39 @@ impl WorkerState {
         .await
         .map_err(|err| format!("Error preparando Java {}: {err}", manifest.minecraft.required_java))?;
 
+        let loader_name = modloader.display_name();
+        let loader_ver = modloader.version().unwrap_or_default();
         self.emit(WorkerEvent::Status(format!(
-            "Instalando NeoForge {neoforge_version}..."
+            "Instalando {loader_name} {loader_ver}..."
         )));
         self.emit(WorkerEvent::Progress(0.18));
 
-        let nf_request = NeoForgeInstallRequest {
+        let ml_request = ModloaderInstallRequest {
             cache_dir: &app_paths.cache_dir,
             java_bin: &java_install.executable,
             target: resolved,
-            neoforge_version: Some(neoforge_version),
+            minecraft_version: &manifest.minecraft.version,
+            modloader: &modloader,
             previous_lockfile,
             force_repair: repair,
         };
 
         let log_tx = self.event_tx.clone();
         let log_ctx = self.egui_ctx.clone();
-        match ensure_neoforge_installed(&self.client, &nf_request, move |line| {
+        match ensure_modloader_installed(&self.client, &ml_request, move |line| {
             let _ = log_tx.send(WorkerEvent::Log(line));
             log_ctx.request_repaint();
         })
         .await
         {
-            Ok(NeoForgeInstallOutcome::Installed { .. }) => {
+            Ok(ModloaderInstallOutcome::Installed { .. }) => {
                 self.emit(WorkerEvent::Log(format!(
-                    "NeoForge {neoforge_version} instalado correctamente."
+                    "{loader_name} {loader_ver} instalado correctamente."
                 )));
                 Ok(())
             }
             Ok(_) => Ok(()),
-            Err(err) => Err(format!("Error instalando NeoForge: {err}")),
+            Err(err) => Err(format!("Error instalando {loader_name}: {err}")),
         }
     }
 
@@ -713,11 +781,10 @@ impl WorkerState {
             }
         }
 
-        if resolved.mode == LauncherMode::TLauncher
-            && let Some(nf_ver) = manifest.minecraft.neoforge_version.as_deref()
-        {
+        if resolved.mode == LauncherMode::TLauncher {
+            let version_id = manifest.minecraft.launcher_version_id();
             self.emit(WorkerEvent::Log(format!(
-                "TLauncher listo: abrí (o reiniciá) TLauncher con la versión neoforge-{nf_ver} para jugar."
+                "TLauncher listo: abrí (o reiniciá) TLauncher con la versión {version_id} para jugar."
             )));
         }
     }
@@ -813,6 +880,10 @@ async fn run_worker(
     // Consume the immediate first tick; startup already triggers an initial CheckRemote.
     poll_ticker.tick().await;
 
+    let mut ping_ticker = interval(Duration::from_secs(SERVER_PING_INTERVAL_SECS));
+    ping_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ping_ticker.tick().await;
+
     loop {
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
@@ -841,6 +912,9 @@ async fn run_worker(
                             .handle_sync(path, mode, selection, ram_allocation, repair)
                             .await;
                     }
+                    UiCommand::RunDiagnostics { path, mode } => {
+                        state.handle_run_diagnostics(path, mode).await;
+                    }
                     UiCommand::ApplySelfUpdate => {
                         state.handle_apply_self_update().await;
                     }
@@ -849,6 +923,15 @@ async fn run_worker(
             _ = poll_ticker.tick() => {
                 state.handle_background_poll().await;
                 state.check_self_update_silently().await;
+            }
+            _ = ping_ticker.tick() => {
+                if let Some(address) = state
+                    .cached_manifest
+                    .as_ref()
+                    .and_then(|m| m.server.address.clone())
+                {
+                    state.spawn_server_ping(address);
+                }
             }
         }
     }

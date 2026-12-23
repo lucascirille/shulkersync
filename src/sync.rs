@@ -19,8 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::config::{LOCKFILE_NAME, SUPPORTED_SCHEMA_VERSION};
 use crate::fs_util::{append_extension, write_atomic_async};
 use crate::manifest::{
-    FileCategory, HashFormat, Manifest, ManifestError, ManifestFile, OptionalSelection,
-    sanitize_relative_path,
+    FileCategory, HashFormat, Manifest, ManifestError, ManifestFile, ModloaderKind, ModloaderSpec,
+    OptionalSelection, sanitize_relative_path,
 };
 
 pub const DEFAULT_CONCURRENCY: usize = 8;
@@ -76,7 +76,11 @@ pub struct Lockfile {
     pub schema_version: u32,
     pub server_slug: String,
     pub minecraft_version: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modloader: Option<ModloaderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modloader_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neoforge_version: Option<String>,
     #[serde(default)]
     pub enabled_categories: Vec<FileCategory>,
@@ -86,6 +90,35 @@ pub struct Lockfile {
     pub enabled_optional_files: Vec<String>,
     #[serde(default)]
     pub files: BTreeMap<String, LockedFile>,
+}
+
+impl Lockfile {
+    /// Resuelve el [`ModloaderSpec`] instalado previamente, manteniendo compatibilidad con
+    /// lockfiles anteriores que solo guardaban `neoforge_version`.
+    #[must_use]
+    pub fn modloader_spec(&self) -> ModloaderSpec {
+        let ver = self
+            .modloader_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        let nf = self
+            .neoforge_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        match self.modloader {
+            Some(ModloaderKind::Vanilla) => ModloaderSpec::Vanilla,
+            Some(ModloaderKind::NeoForge) => ver
+                .or(nf)
+                .map_or(ModloaderSpec::Vanilla, ModloaderSpec::NeoForge),
+            Some(ModloaderKind::Fabric) => ver.map_or(ModloaderSpec::Vanilla, ModloaderSpec::Fabric),
+            Some(ModloaderKind::Forge) => ver.map_or(ModloaderSpec::Vanilla, ModloaderSpec::Forge),
+            None => nf.map_or(ModloaderSpec::Vanilla, ModloaderSpec::NeoForge),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,10 +525,13 @@ where
         .collect();
     new_files.retain(|path, _| !preserve_map.contains_key(path.as_str()));
 
+    let resolved_loader = manifest.minecraft.modloader_spec();
     let new_lockfile = Lockfile {
         schema_version: SUPPORTED_SCHEMA_VERSION,
         server_slug: manifest.server.slug.clone(),
         minecraft_version: manifest.minecraft.version.clone(),
+        modloader: Some(resolved_loader.kind()),
+        modloader_version: resolved_loader.version().map(ToOwned::to_owned),
         neoforge_version: manifest.minecraft.neoforge_version.clone(),
         enabled_categories: enabled_optional,
         disabled_optional_files: selection.disabled_files.clone(),
@@ -876,9 +912,12 @@ mod tests {
             minecraft: MinecraftInfo {
                 version: "1.21.1".to_string(),
                 required_java: 21,
+                modloader: Some(ModloaderKind::NeoForge),
+                modloader_version: Some("21.1.268".to_string()),
                 neoforge_version: Some("21.1.268".to_string()),
             },
             preserve_files,
+            optional_groups: vec![],
             files,
         }
     }
@@ -949,6 +988,7 @@ mod tests {
                     category: FileCategory::Required,
                     name: None,
                     description: None,
+                    groups: vec![],
                 },
                 ManifestFile {
                     path: "mods/recommended-client.jar".to_string(),
@@ -960,6 +1000,7 @@ mod tests {
                     category: FileCategory::ClientMod,
                     name: None,
                     description: None,
+                    groups: vec![],
                 },
                 ManifestFile {
                     path: "resourcepacks/recommended.zip".to_string(),
@@ -971,6 +1012,7 @@ mod tests {
                     category: FileCategory::ClientVisuals,
                     name: None,
                     description: None,
+                    groups: vec![],
                 },
                 ManifestFile {
                     path: "config/client-preserved.toml".to_string(),
@@ -982,6 +1024,7 @@ mod tests {
                     category: FileCategory::ClientConfig,
                     name: None,
                     description: None,
+                    groups: vec![],
                 },
             ],
         );
@@ -1100,6 +1143,7 @@ mod tests {
                 category: FileCategory::Required,
                 name: None,
                 description: None,
+                groups: vec![],
             }],
         );
 
@@ -1157,6 +1201,7 @@ mod tests {
                 category: FileCategory::Required,
                 name: None,
                 description: None,
+                groups: vec![],
             }],
         );
 
@@ -1257,6 +1302,7 @@ mod tests {
                     category: FileCategory::ClientMod,
                     name: Some("Sodium".to_string()),
                     description: None,
+                    groups: vec![],
                 },
                 ManifestFile {
                     path: "mods/xaerominimap.jar".to_string(),
@@ -1268,6 +1314,7 @@ mod tests {
                     category: FileCategory::ClientMod,
                     name: None,
                     description: None,
+                    groups: vec![],
                 },
                 ManifestFile {
                     path: "mods/xaeroworldmap.jar".to_string(),
@@ -1279,6 +1326,7 @@ mod tests {
                     category: FileCategory::ClientMod,
                     name: None,
                     description: None,
+                    groups: vec![],
                 },
             ],
         );

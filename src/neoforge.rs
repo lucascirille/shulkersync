@@ -107,7 +107,7 @@ pub fn should_install_neoforge(
         return false;
     };
 
-    if target.mode == LauncherMode::PrismInstance || !target.install_neoforge {
+    if target.mode == LauncherMode::PrismInstance || !target.install_modloader {
         return false;
     }
 
@@ -352,7 +352,7 @@ where
     if request.target.mode == LauncherMode::PrismInstance {
         return Ok(NeoForgeInstallOutcome::SkippedPrism);
     }
-    if !request.target.install_neoforge {
+    if !request.target.install_modloader {
         return Ok(NeoForgeInstallOutcome::SkippedDisabled);
     }
     if !should_install_neoforge(
@@ -427,6 +427,8 @@ mod tests {
             schema_version: 1,
             server_slug: "test-server".to_string(),
             minecraft_version: "1.21.1".to_string(),
+            modloader: neoforge_version.map(|_| crate::manifest::ModloaderKind::NeoForge),
+            modloader_version: neoforge_version.map(ToOwned::to_owned),
             neoforge_version: neoforge_version.map(ToOwned::to_owned),
             enabled_categories: vec![],
             disabled_optional_files: vec![],
@@ -435,13 +437,13 @@ mod tests {
         }
     }
 
-    fn sample_target(mode: LauncherMode, install_neoforge: bool) -> ResolvedLauncherTarget {
+    fn sample_target(mode: LauncherMode, install_modloader: bool) -> ResolvedLauncherTarget {
         ResolvedLauncherTarget {
             mode,
             root_dir: PathBuf::from("/tmp/mc"),
-            mc_dir: install_neoforge.then(|| PathBuf::from("/tmp/mc")),
+            mc_dir: install_modloader.then(|| PathBuf::from("/tmp/mc")),
             game_dir: PathBuf::from("/tmp/mc/instances/test-server"),
-            install_neoforge,
+            install_modloader,
         }
     }
 
@@ -477,7 +479,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             mc_dir: Some(dir.path().to_path_buf()),
             game_dir: dir.path().join("instances/test-server"),
-            install_neoforge: true,
+            install_modloader: true,
         };
         // Manifest without NeoForge -> never installs NeoForge
         assert!(!should_install_neoforge(&standard, None, None, false));
