@@ -33,29 +33,20 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: windows
             os: windows-latest
-            optional: false
             rust_targets: x86_64-pc-windows-msvc
             test_target: x86_64-pc-windows-msvc
             builds: "x86_64-pc-windows-msvc:shulkersync.exe:shulkersync-windows-x86_64.exe"
           - platform: linux
             os: ubuntu-22.04
-            optional: false
             rust_targets: x86_64-unknown-linux-gnu
             test_target: x86_64-unknown-linux-gnu
             builds: "x86_64-unknown-linux-gnu:shulkersync:shulkersync-linux-x86_64"
-          - platform: macos
-            os: macos-latest
-            optional: true
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            test_target: aarch64-apple-darwin
-            builds: "aarch64-apple-darwin:shulkersync:shulkersync-macos-aarch64 x86_64-apple-darwin:shulkersync:shulkersync-macos-x86_64"
 
     steps:
       - name: Checkout
@@ -112,9 +103,106 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Usa el pool Intel (`macos-15-intel`, 4 vCPU / 14 GB RAM) para esquivar la saturación
+  # de runners macOS ARM64 en el tier gratuito, compilando igual ambos targets (arm64 + x86_64).
+  build-macos:
+    name: Build (macos - Intel runner)
+    runs-on: macos-15-intel
+    continue-on-error: true
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-intel-x86_64-aarch64
+
+      - name: Run unit tests
+        run: cargo test --locked --target x86_64-apple-darwin
+
+      - name: Build and stage release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for entry in "x86_64-apple-darwin:shulkersync:shulkersync-macos-x86_64" "aarch64-apple-darwin:shulkersync:shulkersync-macos-aarch64"; do
+            IFS=':' read -r target bin_name asset_name <<< "$entry"
+            echo "::group::Building ${asset_name} (${target})"
+            cargo build --release --locked --target "${target}"
+            cp "target/${target}/release/${bin_name}" "dist/${asset_name}"
+            chmod +x "dist/${asset_name}"
+            echo "::endgroup::"
+          done
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: shulkersync-macos
+          path: dist/*
+          if-no-files-found: error
+
+  # Reintento automático en el pool ARM64 (`macos-15`) solo si falló/se canceló el runner Intel.
+  build-macos-fallback:
+    name: Build (macos - ARM64 fallback)
+    needs: build-macos
+    if: ${{ always() && needs.build-macos.result != 'success' }}
+    runs-on: macos-15
+    continue-on-error: true
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64-aarch64-x86_64
+
+      - name: Run unit tests
+        run: cargo test --locked --target aarch64-apple-darwin
+
+      - name: Build and stage release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for entry in "aarch64-apple-darwin:shulkersync:shulkersync-macos-aarch64" "x86_64-apple-darwin:shulkersync:shulkersync-macos-x86_64"; do
+            IFS=':' read -r target bin_name asset_name <<< "$entry"
+            echo "::group::Building ${asset_name} (${target})"
+            cargo build --release --locked --target "${target}"
+            cp "target/${target}/release/${bin_name}" "dist/${asset_name}"
+            chmod +x "dist/${asset_name}"
+            echo "::endgroup::"
+          done
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: shulkersync-macos-fallback
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release & update.json
-    needs: build
+    needs: [build, build-macos, build-macos-fallback]
+    # Publica siempre que Windows + Linux pasen, incluso si ambos pools de macOS fueran cancelados por GitHub.
+    if: ${{ always() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -136,13 +224,16 @@ jobs:
           BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
           cd release-assets
-          # Windows and Linux are required for every release; macOS assets are included when available
           test -f shulkersync-windows-x86_64.exe
           test -f shulkersync-linux-x86_64
 
           BINARIES=(shulkersync-windows-x86_64.exe shulkersync-linux-x86_64)
-          [[ -f shulkersync-macos-aarch64 ]] && BINARIES+=(shulkersync-macos-aarch64)
-          [[ -f shulkersync-macos-x86_64 ]] && BINARIES+=(shulkersync-macos-x86_64)
+          if [[ -f shulkersync-macos-aarch64 ]]; then
+            BINARIES+=(shulkersync-macos-aarch64)
+          fi
+          if [[ -f shulkersync-macos-x86_64 ]]; then
+            BINARIES+=(shulkersync-macos-x86_64)
+          fi
 
           sha256sum "${BINARIES[@]}" > SHA256SUMS.txt
 
@@ -150,8 +241,12 @@ jobs:
           LIN_SHA="$(sha256sum shulkersync-linux-x86_64 | awk '{print $1}')"
           MAC_ARM_SHA=""
           MAC_X64_SHA=""
-          [[ -f shulkersync-macos-aarch64 ]] && MAC_ARM_SHA="$(sha256sum shulkersync-macos-aarch64 | awk '{print $1}')"
-          [[ -f shulkersync-macos-x86_64 ]] && MAC_X64_SHA="$(sha256sum shulkersync-macos-x86_64 | awk '{print $1}')"
+          if [[ -f shulkersync-macos-aarch64 ]]; then
+            MAC_ARM_SHA="$(sha256sum shulkersync-macos-aarch64 | awk '{print $1}')"
+          fi
+          if [[ -f shulkersync-macos-x86_64 ]]; then
+            MAC_X64_SHA="$(sha256sum shulkersync-macos-x86_64 | awk '{print $1}')"
+          fi
 
           jq -n \
             --arg version "$VERSION" \
@@ -196,8 +291,12 @@ jobs:
             release-assets/SHA256SUMS.txt
             release-assets/update.json
           )
-          [[ -f release-assets/shulkersync-macos-aarch64 ]] && ASSETS+=(release-assets/shulkersync-macos-aarch64)
-          [[ -f release-assets/shulkersync-macos-x86_64 ]] && ASSETS+=(release-assets/shulkersync-macos-x86_64)
+          if [[ -f release-assets/shulkersync-macos-aarch64 ]]; then
+            ASSETS+=(release-assets/shulkersync-macos-aarch64)
+          fi
+          if [[ -f release-assets/shulkersync-macos-x86_64 ]]; then
+            ASSETS+=(release-assets/shulkersync-macos-x86_64)
+          fi
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
