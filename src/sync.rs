@@ -20,7 +20,7 @@ use crate::config::{LOCKFILE_NAME, SUPPORTED_SCHEMA_VERSION};
 use crate::fs_util::{append_extension, write_atomic_async};
 use crate::manifest::{
     FileCategory, HashFormat, Manifest, ManifestError, ManifestFile, ModloaderKind, ModloaderSpec,
-    OptionalSelection, sanitize_relative_path,
+    OptionalSelection, RecommendedKeybind, sanitize_relative_path,
 };
 
 pub const DEFAULT_CONCURRENCY: usize = 8;
@@ -88,6 +88,9 @@ pub struct Lockfile {
     pub disabled_optional_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_optional_files: Vec<String>,
+    /// Historial de controles recomendados ya aplicados u omitidos por el jugador (vive dentro de `<game_dir>/.shulkersync.lock.json`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybind_history: BTreeMap<String, String>,
     #[serde(default)]
     pub files: BTreeMap<String, LockedFile>,
 }
@@ -231,6 +234,53 @@ pub async fn save_lockfile_atomic(game_dir: &Path, lockfile: &Lockfile) -> Resul
     write_atomic_async(&path, &serialized)
         .await
         .map_err(|(err_path, source)| SyncError::Io { path: err_path, source })
+}
+
+/// Computes the exact delta of `manifest.recommended_keybinds` that have never been applied
+/// or acknowledged (or whose recommended value changed) relative to `<game_dir>/.shulkersync.lock.json`.
+#[must_use]
+pub fn compute_pending_keybinds(
+    manifest: &Manifest,
+    previous_lockfile: Option<&Lockfile>,
+) -> Vec<RecommendedKeybind> {
+    manifest
+        .recommended_keybinds
+        .iter()
+        .filter(|kb| {
+            previous_lockfile
+                .and_then(|lock| lock.keybind_history.get(&kb.key))
+                .map(String::as_str)
+                != Some(kb.value.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Records `keybinds` into `<game_dir>/.shulkersync.lock.json` (`keybind_history`) so they are
+/// not prompted again on future syncs (whether applied or dismissed by the player).
+pub async fn record_keybinds_in_lockfile(
+    game_dir: &Path,
+    keybinds: &[RecommendedKeybind],
+) -> Result<bool, SyncError> {
+    if keybinds.is_empty() {
+        return Ok(false);
+    }
+    let Some(mut lockfile) = load_lockfile(game_dir).await? else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for kb in keybinds {
+        if lockfile.keybind_history.get(&kb.key).map(String::as_str) != Some(kb.value.as_str()) {
+            lockfile
+                .keybind_history
+                .insert(kb.key.clone(), kb.value.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        save_lockfile_atomic(game_dir, &lockfile).await?;
+    }
+    Ok(changed)
 }
 
 /// Calculates the synchronization diff against the filesystem and previous lockfile.
@@ -525,6 +575,11 @@ where
         .collect();
     new_files.retain(|path, _| !preserve_map.contains_key(path.as_str()));
 
+    let preserved_keybind_history = previous_lockfile
+        .as_ref()
+        .map(|lock| lock.keybind_history.clone())
+        .unwrap_or_default();
+
     let resolved_loader = manifest.minecraft.modloader_spec();
     let new_lockfile = Lockfile {
         schema_version: SUPPORTED_SCHEMA_VERSION,
@@ -536,6 +591,7 @@ where
         enabled_categories: enabled_optional,
         disabled_optional_files: selection.disabled_files.clone(),
         enabled_optional_files: selection.enabled_files.clone(),
+        keybind_history: preserved_keybind_history,
         files: new_files,
     };
 
@@ -918,6 +974,7 @@ mod tests {
             },
             preserve_files,
             optional_groups: vec![],
+            recommended_keybinds: vec![],
             files,
         }
     }
@@ -1372,6 +1429,68 @@ mod tests {
         assert!(!game_dir.path().join("mods/xaeroworldmap.jar").exists());
 
         server_handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tracks_keybind_history_in_game_dir_lockfile_and_computes_incremental_delta()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let game_dir = tempdir()?;
+        let kb_waypoint = RecommendedKeybind {
+            key: "key_gui.xaero_new_waypoint".to_string(),
+            value: "key.keyboard.i".to_string(),
+            label: "Nuevo Waypoint".to_string(),
+            group: "Xaero's Minimap".to_string(),
+        };
+        let kb_mute = RecommendedKeybind {
+            key: "key_key.mute_microphone".to_string(),
+            value: "key.keyboard.caps.lock".to_string(),
+            label: "Mutear micrófono".to_string(),
+            group: "Simple Voice Chat".to_string(),
+        };
+        let kb_new_mod = RecommendedKeybind {
+            key: "key_key.curios.open.desc".to_string(),
+            value: "key.keyboard.k".to_string(),
+            label: "Abrir Curios".to_string(),
+            group: "Curios".to_string(),
+        };
+
+        let mut manifest = make_manifest("https://example.invalid", vec![], vec![]);
+        manifest.recommended_keybinds = vec![kb_waypoint.clone(), kb_mute.clone()];
+
+        // Fresh install: all recommended keybinds are pending
+        assert_eq!(compute_pending_keybinds(&manifest, None).len(), 2);
+
+        // Save initial lockfile inside game_dir and record first batch of keybinds
+        save_lockfile_atomic(
+            game_dir.path(),
+            &Lockfile {
+                schema_version: SUPPORTED_SCHEMA_VERSION,
+                server_slug: manifest.server.slug.clone(),
+                minecraft_version: manifest.minecraft.version.clone(),
+                modloader: Some(ModloaderKind::NeoForge),
+                modloader_version: Some("21.1.268".to_string()),
+                neoforge_version: Some("21.1.268".to_string()),
+                enabled_categories: vec![],
+                disabled_optional_files: vec![],
+                enabled_optional_files: vec![],
+                keybind_history: BTreeMap::new(),
+                files: BTreeMap::new(),
+            },
+        )
+        .await?;
+        assert!(record_keybinds_in_lockfile(game_dir.path(), &manifest.recommended_keybinds).await?);
+
+        let lock_after = load_lockfile(game_dir.path()).await?.expect("lockfile");
+        assert!(game_dir.path().join(LOCKFILE_NAME).is_file());
+        // Same manifest -> 0 pending keybinds (player customizations never overwritten)
+        assert!(compute_pending_keybinds(&manifest, Some(&lock_after)).is_empty());
+
+        // Server later adds a new mod keybind -> ONLY that 1 new keybind is pending
+        manifest.recommended_keybinds.push(kb_new_mod.clone());
+        let delta = compute_pending_keybinds(&manifest, Some(&lock_after));
+        assert_eq!(delta, vec![kb_new_mod]);
+
         Ok(())
     }
 }

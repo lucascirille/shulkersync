@@ -3,13 +3,14 @@
 //! Activa los resourcepacks gestionados por ShulkerSync y retira los desactivados sin modificar
 //! ninguna otra preferencia del jugador ni packs propios, creando backup `.bak` antes de escribir.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::fs_util::write_atomic_sync;
+use crate::manifest::RecommendedKeybind;
 
 pub const OPTIONS_TXT_FILE_NAME: &str = "options.txt";
 const RESOURCE_PACKS_PREFIX: &str = "resourcePacks:";
@@ -35,6 +36,13 @@ pub enum OptionsTxtError {
 pub enum OptionsTxtOutcome {
     Created { added: Vec<String> },
     Updated { added: Vec<String>, removed: Vec<String> },
+    Unchanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeybindsSyncOutcome {
+    Created { applied: Vec<String> },
+    Updated { applied: Vec<String> },
     Unchanged,
 }
 
@@ -189,6 +197,89 @@ pub fn sync_resource_packs_in_options_txt(
     Ok(OptionsTxtOutcome::Updated { added, removed })
 }
 
+/// Applies only the given `keybinds` inside `<game_dir>/options.txt` without touching any other
+/// game option, resource pack, or unrelated player keybind:
+///
+/// - If `options.txt` does not exist, creates a minimal `options.txt` containing only these
+///   `key_...:<value>` lines (Minecraft populates all remaining defaults on first launch).
+/// - If `options.txt` already exists, creates `options.txt.bak`, replaces only matching `key_...:`
+///   lines in place (or appends missing ones), preserves CRLF/LF endings and all other lines, and
+///   writes atomically via `.tmp` + `rename`.
+pub fn apply_keybinds_in_options_txt(
+    game_dir: &Path,
+    keybinds: &[RecommendedKeybind],
+) -> Result<KeybindsSyncOutcome, OptionsTxtError> {
+    if keybinds.is_empty() {
+        return Ok(KeybindsSyncOutcome::Unchanged);
+    }
+
+    let path = game_dir.join(OPTIONS_TXT_FILE_NAME);
+    if !path.exists() {
+        let mut applied = Vec::with_capacity(keybinds.len());
+        let mut content = String::new();
+        for kb in keybinds {
+            content.push_str(&kb.key);
+            content.push(':');
+            content.push_str(&kb.value);
+            content.push('\n');
+            applied.push(kb.key.clone());
+        }
+        write_atomic(&path, content.as_bytes(), false)?;
+        return Ok(KeybindsSyncOutcome::Created { applied });
+    }
+
+    let raw = fs::read_to_string(&path).map_err(|source| OptionsTxtError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = raw.ends_with('\n');
+
+    let mut lines: Vec<String> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if had_trailing_newline && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+
+    let mut existing_index: HashMap<String, usize> = HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((k, _)) = line.split_once(':')
+            && k.starts_with("key_")
+        {
+            existing_index.insert(k.to_string(), idx);
+        }
+    }
+
+    let mut applied = Vec::new();
+    for kb in keybinds {
+        let desired_line = format!("{}:{}", kb.key, kb.value);
+        if let Some(&idx) = existing_index.get(&kb.key) {
+            if lines[idx] != desired_line {
+                lines[idx] = desired_line;
+                applied.push(kb.key.clone());
+            }
+        } else {
+            existing_index.insert(kb.key.clone(), lines.len());
+            lines.push(desired_line);
+            applied.push(kb.key.clone());
+        }
+    }
+
+    if applied.is_empty() {
+        return Ok(KeybindsSyncOutcome::Unchanged);
+    }
+
+    let mut output = lines.join(line_ending);
+    if had_trailing_newline || !output.is_empty() {
+        output.push_str(line_ending);
+    }
+
+    write_atomic(&path, output.as_bytes(), true)?;
+    Ok(KeybindsSyncOutcome::Updated { applied })
+}
+
 fn dedup_ordered(iter: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -310,5 +401,94 @@ mod tests {
             fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read"),
             broken
         );
+    }
+
+    #[test]
+    fn applies_keybinds_surgically_preserving_user_settings_and_other_keys()
+    -> Result<(), OptionsTxtError> {
+        let dir = tempdir().expect("tempdir");
+        let initial = vec![
+            RecommendedKeybind {
+                key: "key_gui.xaero_new_waypoint".to_string(),
+                value: "key.keyboard.i".to_string(),
+                label: "Nuevo Waypoint".to_string(),
+                group: "Xaero's Minimap".to_string(),
+            },
+            RecommendedKeybind {
+                key: "key_key.mute_microphone".to_string(),
+                value: "key.keyboard.caps.lock".to_string(),
+                label: "Mutear micrófono".to_string(),
+                group: "Simple Voice Chat".to_string(),
+            },
+        ];
+
+        // Fresh install creates minimal options.txt
+        let created = apply_keybinds_in_options_txt(dir.path(), &initial)?;
+        assert_eq!(
+            created,
+            KeybindsSyncOutcome::Created {
+                applied: vec![
+                    "key_gui.xaero_new_waypoint".to_string(),
+                    "key_key.mute_microphone".to_string(),
+                ]
+            }
+        );
+
+        // Idempotent when already matching
+        assert_eq!(
+            apply_keybinds_in_options_txt(dir.path(), &initial)?,
+            KeybindsSyncOutcome::Unchanged
+        );
+
+        // Existing options.txt with CRLF, custom user keys, and video settings
+        let custom_options = concat!(
+            "fov:1.0\r\n",
+            "key_key.forward:key.keyboard.e\r\n",
+            "key_gui.xaero_new_waypoint:key.keyboard.b\r\n",
+            "renderDistance:14\r\n"
+        );
+        fs::write(dir.path().join(OPTIONS_TXT_FILE_NAME), custom_options).expect("write");
+
+        let delta = vec![
+            RecommendedKeybind {
+                key: "key_gui.xaero_new_waypoint".to_string(),
+                value: "key.keyboard.i".to_string(),
+                label: "Nuevo Waypoint".to_string(),
+                group: "Xaero's Minimap".to_string(),
+            },
+            RecommendedKeybind {
+                key: "key_key.corpse.death_history".to_string(),
+                value: "key.keyboard.minus".to_string(),
+                label: "Historial de muertes".to_string(),
+                group: "Corpse".to_string(),
+            },
+        ];
+        let updated = apply_keybinds_in_options_txt(dir.path(), &delta)?;
+        assert_eq!(
+            updated,
+            KeybindsSyncOutcome::Updated {
+                applied: vec![
+                    "key_gui.xaero_new_waypoint".to_string(),
+                    "key_key.corpse.death_history".to_string(),
+                ]
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("options.txt.bak")).expect("bak"),
+            custom_options
+        );
+        let result = fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read");
+        assert_eq!(
+            result,
+            concat!(
+                "fov:1.0\r\n",
+                "key_key.forward:key.keyboard.e\r\n",
+                "key_gui.xaero_new_waypoint:key.keyboard.i\r\n",
+                "renderDistance:14\r\n",
+                "key_key.corpse.death_history:key.keyboard.minus\r\n"
+            )
+        );
+
+        Ok(())
     }
 }

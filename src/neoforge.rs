@@ -433,6 +433,7 @@ mod tests {
             enabled_categories: vec![],
             disabled_optional_files: vec![],
             enabled_optional_files: vec![],
+            keybind_history: BTreeMap::new(),
             files: BTreeMap::new(),
         }
     }

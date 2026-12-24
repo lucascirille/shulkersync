@@ -41,6 +41,12 @@ pub enum ManifestError {
     #[error("duplicate optional_group id in manifest: `{0}`")]
     DuplicateOptionalGroup(String),
 
+    #[error("invalid recommended_keybinds entry `{key}`: {reason}")]
+    InvalidKeybind { key: String, reason: &'static str },
+
+    #[error("duplicate recommended_keybinds entry in manifest: `{0}`")]
+    DuplicateKeybind(String),
+
     #[error("invalid relative path `{path}`: {reason}")]
     InvalidPath { path: String, reason: &'static str },
 
@@ -842,6 +848,86 @@ fn capitalize_word(word: &str) -> String {
     out
 }
 
+/// Tecla recomendada sin conflictos para `options.txt` (aplicada solo una vez o como delta opcional).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedKeybind {
+    pub key: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+impl RecommendedKeybind {
+    /// Etiqueta legible para la UI (usa `label` del manifiesto o deriva un nombre limpio desde `key`).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let trimmed = self.label.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        let stripped = self
+            .key
+            .strip_prefix("key_key.")
+            .or_else(|| self.key.strip_prefix("key_gui."))
+            .or_else(|| self.key.strip_prefix("key_"))
+            .unwrap_or(&self.key);
+        stripped.replace(['.', '_'], " ")
+    }
+
+    /// Formatea un código de tecla de Minecraft (ej. `key.keyboard.caps.lock`) en texto legible.
+    #[must_use]
+    pub fn display_key_name(&self) -> String {
+        let raw = self.value.trim();
+        let (base, modifier) = match raw.split_once(':') {
+            Some((b, m)) => (b, Some(m)),
+            None => (raw, None),
+        };
+        let key_part = if let Some(kbd) = base.strip_prefix("key.keyboard.") {
+            match kbd {
+                "unknown" => "Sin asignar".to_string(),
+                "caps.lock" => "Bloq Mayús".to_string(),
+                "minus" => "-".to_string(),
+                "equal" => "=".to_string(),
+                "semicolon" => ";".to_string(),
+                "apostrophe" => "'".to_string(),
+                "comma" => ",".to_string(),
+                "period" => ".".to_string(),
+                "slash" => "/".to_string(),
+                "backslash" => "\\".to_string(),
+                "left.bracket" => "[".to_string(),
+                "right.bracket" => "]".to_string(),
+                "grave.accent" => "`".to_string(),
+                "space" => "Espacio".to_string(),
+                "left.shift" => "Shift Izq.".to_string(),
+                "right.shift" => "Shift Der.".to_string(),
+                "left.control" => "Ctrl Izq.".to_string(),
+                "right.control" => "Ctrl Der.".to_string(),
+                "left.alt" => "Alt Izq.".to_string(),
+                "right.alt" => "Alt Der.".to_string(),
+                other => other.replace('.', " ").to_uppercase(),
+            }
+        } else if let Some(mouse) = base.strip_prefix("key.mouse.") {
+            match mouse {
+                "left" => "Clic Izq.".to_string(),
+                "right" => "Clic Der.".to_string(),
+                "middle" => "Clic Medio".to_string(),
+                other => format!("Mouse {other}"),
+            }
+        } else {
+            base.to_string()
+        };
+
+        match modifier {
+            Some(m) if !m.is_empty() && key_part != "Sin asignar" => {
+                format!("{} + {key_part}", m.to_uppercase())
+            }
+            _ => key_part,
+        }
+    }
+}
+
 /// Validated, client-safe manifest representation (with `side == "server"` entries stripped).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -852,6 +938,8 @@ pub struct Manifest {
     pub preserve_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_groups: Vec<OptionalGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_keybinds: Vec<RecommendedKeybind>,
     pub files: Vec<ManifestFile>,
 }
 
@@ -902,6 +990,8 @@ struct RawManifest {
     preserve_files: Vec<String>,
     #[serde(default)]
     optional_groups: Vec<OptionalGroup>,
+    #[serde(default)]
+    recommended_keybinds: Vec<RecommendedKeybind>,
     files: Vec<ManifestFile>,
 }
 
@@ -1073,6 +1163,20 @@ pub fn parse_and_validate_manifest(raw_json: &str) -> Result<Manifest, ManifestE
         });
     }
 
+    let mut recommended_keybinds = Vec::with_capacity(raw.recommended_keybinds.len());
+    let mut seen_keybinds = HashSet::with_capacity(raw.recommended_keybinds.len());
+    for mut kb in raw.recommended_keybinds {
+        kb.key = kb.key.trim().to_string();
+        kb.value = kb.value.trim().to_string();
+        kb.label = kb.label.trim().to_string();
+        kb.group = kb.group.trim().to_string();
+        validate_recommended_keybind(&kb)?;
+        if !seen_keybinds.insert(kb.key.clone()) {
+            return Err(ManifestError::DuplicateKeybind(kb.key));
+        }
+        recommended_keybinds.push(kb);
+    }
+
     let mut files = Vec::with_capacity(raw.files.len());
     let mut seen_paths = HashSet::with_capacity(raw.files.len());
 
@@ -1134,8 +1238,33 @@ pub fn parse_and_validate_manifest(raw_json: &str) -> Result<Manifest, ManifestE
         },
         preserve_files,
         optional_groups,
+        recommended_keybinds,
         files,
     })
+}
+
+pub fn validate_recommended_keybind(kb: &RecommendedKeybind) -> Result<(), ManifestError> {
+    let key = kb.key.trim();
+    if !key.starts_with("key_") || key.len() <= "key_".len() {
+        return Err(ManifestError::InvalidKeybind {
+            key: key.to_string(),
+            reason: "key must start with `key_` followed by a non-empty Minecraft keybind id",
+        });
+    }
+    if key.contains(':') || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ManifestError::InvalidKeybind {
+            key: key.to_string(),
+            reason: "key must not contain `:`, whitespace, or control characters",
+        });
+    }
+    let val = kb.value.trim();
+    if val.is_empty() || val.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ManifestError::InvalidKeybind {
+            key: key.to_string(),
+            reason: "value must be a non-empty key code without whitespace or control characters",
+        });
+    }
+    Ok(())
 }
 
 fn validate_loader_version(version: &str) -> Result<(), ManifestError> {

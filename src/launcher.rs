@@ -1303,6 +1303,7 @@ mod tests {
             },
             preserve_files: vec![],
             optional_groups: vec![],
+            recommended_keybinds: vec![],
             files: vec![],
         }
     }

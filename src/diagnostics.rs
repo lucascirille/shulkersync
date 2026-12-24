@@ -401,6 +401,7 @@ mod tests {
                 enabled_categories: vec![],
                 disabled_optional_files: vec![],
                 enabled_optional_files: vec![],
+                keybind_history: std::collections::BTreeMap::new(),
                 files: std::collections::BTreeMap::from([(
                     "mods/managed.jar".to_string(),
                     crate::sync::LockedFile {

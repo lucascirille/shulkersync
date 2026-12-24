@@ -34,15 +34,19 @@ use shulkersync::modloader::{
     ModloaderInstallOutcome, ModloaderInstallRequest, ensure_modloader_installed,
     should_install_modloader,
 };
-use shulkersync::options_txt::{OptionsTxtOutcome, sync_resource_packs_in_options_txt};
+use shulkersync::options_txt::{
+    KeybindsSyncOutcome, OptionsTxtOutcome, apply_keybinds_in_options_txt,
+    sync_resource_packs_in_options_txt,
+};
 use shulkersync::ping::{DEFAULT_PING_TIMEOUT, check_server_status};
 use shulkersync::servers_dat::{ServersDatOutcome, ensure_server_in_servers_dat};
 use shulkersync::sync::{
-    Lockfile, SyncOptions, SyncProgress, SyncReport, load_lockfile, plan_sync_with_selection,
-    sync_instance_with_selection,
+    Lockfile, SyncOptions, SyncProgress, SyncReport, compute_pending_keybinds, load_lockfile,
+    plan_sync_with_selection, record_keybinds_in_lockfile, sync_instance_with_selection,
 };
 use shulkersync::ui::{
-    OptionalFileItem, PackSummary, ShulkerSyncApp, UiCommand, UpdateInfo, WorkerEvent, theme,
+    KeybindsAction, OptionalFileItem, PackSummary, ShulkerSyncApp, UiCommand, UpdateInfo,
+    WorkerEvent, theme,
 };
 use shulkersync::updater::{
     apply_self_update_and_relaunch, check_for_update, download_and_verify_update,
@@ -231,43 +235,45 @@ impl WorkerState {
         ctx: &CheckContext,
         emit_warnings: bool,
     ) -> PackSummary {
-        let (pending_changes, has_existing_install) = if let Some(root_dir) = &ctx.target_dir {
-            let resolved = resolve_launcher_target(root_dir, ctx.mode_override, manifest);
-            match load_lockfile(&resolved.game_dir).await {
-                Ok(prev_lock) => {
-                    let has_install = prev_lock.is_some();
-                    match plan_sync_with_selection(
-                        &resolved.game_dir,
-                        manifest,
-                        &ctx.selection,
-                        prev_lock.as_ref(),
-                        false,
-                    )
-                    .await
-                    {
-                        Ok(plan) => (Some(plan.total_changes()), has_install),
-                        Err(err) => {
-                            if emit_warnings {
-                                self.emit(WorkerEvent::Warning(format!(
-                                    "No se pudo calcular el diff local: {err}"
-                                )));
+        let (pending_changes, has_existing_install, pending_keybinds) =
+            if let Some(root_dir) = &ctx.target_dir {
+                let resolved = resolve_launcher_target(root_dir, ctx.mode_override, manifest);
+                match load_lockfile(&resolved.game_dir).await {
+                    Ok(prev_lock) => {
+                        let has_install = prev_lock.is_some();
+                        let pending_kb = compute_pending_keybinds(manifest, prev_lock.as_ref());
+                        match plan_sync_with_selection(
+                            &resolved.game_dir,
+                            manifest,
+                            &ctx.selection,
+                            prev_lock.as_ref(),
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(plan) => (Some(plan.total_changes()), has_install, pending_kb),
+                            Err(err) => {
+                                if emit_warnings {
+                                    self.emit(WorkerEvent::Warning(format!(
+                                        "No se pudo calcular el diff local: {err}"
+                                    )));
+                                }
+                                (None, has_install, pending_kb)
                             }
-                            (None, has_install)
                         }
                     }
-                }
-                Err(err) => {
-                    if emit_warnings {
-                        self.emit(WorkerEvent::Warning(format!(
-                            "No se pudo leer el lockfile previo: {err}"
-                        )));
+                    Err(err) => {
+                        if emit_warnings {
+                            self.emit(WorkerEvent::Warning(format!(
+                                "No se pudo leer el lockfile previo: {err}"
+                            )));
+                        }
+                        (None, false, compute_pending_keybinds(manifest, None))
                     }
-                    (None, false)
                 }
-            }
-        } else {
-            (None, false)
-        };
+            } else {
+                (None, false, compute_pending_keybinds(manifest, None))
+            };
 
         let optional_files = manifest
             .files
@@ -293,6 +299,8 @@ impl WorkerState {
             available_optional_categories: manifest.available_optional_categories(),
             optional_groups: manifest.optional_groups.clone(),
             optional_files,
+            recommended_keybinds_total: manifest.recommended_keybinds.len(),
+            pending_keybinds,
             pending_changes,
             has_existing_install,
         }
@@ -492,6 +500,7 @@ impl WorkerState {
         mode: LauncherMode,
         selection: OptionalSelection,
         ram_allocation: Option<RamAllocation>,
+        keybinds_action: KeybindsAction,
         repair: bool,
     ) {
         let manifest = match self.cached_manifest.clone() {
@@ -609,10 +618,20 @@ impl WorkerState {
         .await
         {
             Ok(report) => {
-                self.apply_post_sync_integrations(&manifest, &resolved, &selection, &report);
+                self.apply_post_sync_integrations(
+                    &manifest,
+                    &resolved,
+                    &selection,
+                    &report,
+                    previous_lockfile.as_ref(),
+                    keybinds_action,
+                )
+                .await;
 
                 if let Some(ctx) = self.last_check.clone() {
-                    self.last_summary = Some(self.compute_pack_summary(&manifest, &ctx, false).await);
+                    let summary = self.compute_pack_summary(&manifest, &ctx, false).await;
+                    self.last_summary = Some(summary.clone());
+                    self.emit(WorkerEvent::PackSummary(summary));
                 }
 
                 self.emit(WorkerEvent::Done {
@@ -708,12 +727,14 @@ impl WorkerState {
         }
     }
 
-    fn apply_post_sync_integrations(
+    async fn apply_post_sync_integrations(
         &self,
         manifest: &Manifest,
         resolved: &ResolvedLauncherTarget,
         selection: &OptionalSelection,
         report: &SyncReport,
+        previous_lockfile: Option<&Lockfile>,
+        keybinds_action: KeybindsAction,
     ) {
         if let Some(address) = manifest.server.address.as_deref() {
             match ensure_server_in_servers_dat(&resolved.game_dir, &manifest.server.name, address) {
@@ -781,11 +802,131 @@ impl WorkerState {
             }
         }
 
+        let pending_keybinds = compute_pending_keybinds(manifest, previous_lockfile);
+        match keybinds_action {
+            KeybindsAction::ApplyPending if !pending_keybinds.is_empty() => {
+                match apply_keybinds_in_options_txt(&resolved.game_dir, &pending_keybinds) {
+                    Ok(KeybindsSyncOutcome::Created { applied }) => {
+                        self.emit(WorkerEvent::Log(format!(
+                            "options.txt creado con {} control(es) recomendado(s) sin conflictos.",
+                            applied.len()
+                        )));
+                        let _ = record_keybinds_in_lockfile(&resolved.game_dir, &pending_keybinds)
+                            .await;
+                    }
+                    Ok(KeybindsSyncOutcome::Updated { applied }) => {
+                        self.emit(WorkerEvent::Log(format!(
+                            "options.txt actualizado con {} control(es) nuevo(s) (el resto de tus teclas se conservó).",
+                            applied.len()
+                        )));
+                        let _ = record_keybinds_in_lockfile(&resolved.game_dir, &pending_keybinds)
+                            .await;
+                    }
+                    Ok(KeybindsSyncOutcome::Unchanged) => {
+                        let _ = record_keybinds_in_lockfile(&resolved.game_dir, &pending_keybinds)
+                            .await;
+                    }
+                    Err(err) => {
+                        self.emit(WorkerEvent::Warning(format!(
+                            "No se pudieron aplicar los controles recomendados en options.txt: {err}"
+                        )));
+                    }
+                }
+            }
+            KeybindsAction::DismissPending if !pending_keybinds.is_empty() => {
+                if let Err(err) =
+                    record_keybinds_in_lockfile(&resolved.game_dir, &pending_keybinds).await
+                {
+                    self.emit(WorkerEvent::Warning(format!(
+                        "No se pudo guardar el historial de controles en el lockfile: {err}"
+                    )));
+                } else {
+                    self.emit(WorkerEvent::Log(
+                        "Controles recomendados omitidos por elección del jugador (tus teclas se conservan)."
+                            .to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+
         if resolved.mode == LauncherMode::TLauncher {
             let version_id = manifest.minecraft.launcher_version_id();
             self.emit(WorkerEvent::Log(format!(
                 "TLauncher listo: abrí (o reiniciá) TLauncher con la versión {version_id} para jugar."
             )));
+        }
+    }
+
+    async fn handle_pending_keybinds_only(
+        &mut self,
+        path: PathBuf,
+        mode: LauncherMode,
+        apply_to_options: bool,
+    ) {
+        let manifest = match self.cached_manifest.clone() {
+            Some(m) => m,
+            None => match self.fetch_and_cache_manifest(false).await {
+                Ok(m) => m,
+                Err(err) => {
+                    self.emit(WorkerEvent::Error(err));
+                    return;
+                }
+            },
+        };
+
+        let resolved = resolve_launcher_target(&path, Some(mode), &manifest);
+        let prev_lock = match load_lockfile(&resolved.game_dir).await {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.emit(WorkerEvent::Error(format!(
+                    "No se pudo leer .shulkersync.lock.json: {err}"
+                )));
+                return;
+            }
+        };
+        let pending = compute_pending_keybinds(&manifest, prev_lock.as_ref());
+        if !pending.is_empty() {
+            if apply_to_options {
+                match apply_keybinds_in_options_txt(&resolved.game_dir, &pending) {
+                    Ok(KeybindsSyncOutcome::Created { applied })
+                    | Ok(KeybindsSyncOutcome::Updated { applied }) => {
+                        self.emit(WorkerEvent::Log(format!(
+                            "Se aplicaron {} control(es) recomendado(s) en options.txt (tus demás teclas quedaron intactas).",
+                            applied.len()
+                        )));
+                    }
+                    Ok(KeybindsSyncOutcome::Unchanged) => {
+                        self.emit(WorkerEvent::Log(
+                            "Tus controles en options.txt ya coincidían con las teclas recomendadas."
+                                .to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.emit(WorkerEvent::Error(format!(
+                            "No se pudieron aplicar las teclas en options.txt: {err}"
+                        )));
+                        return;
+                    }
+                }
+            } else {
+                self.emit(WorkerEvent::Log(
+                    "Controles nuevos descartados: tus teclas actuales en options.txt se conservan intactas."
+                        .to_string(),
+                ));
+            }
+
+            if let Err(err) = record_keybinds_in_lockfile(&resolved.game_dir, &pending).await {
+                self.emit(WorkerEvent::Warning(format!(
+                    "No se pudo actualizar .shulkersync.lock.json: {err}"
+                )));
+            }
+        }
+
+        if let Some(ctx) = self.last_check.clone() {
+            let summary = self.compute_pack_summary(&manifest, &ctx, false).await;
+            self.last_summary = Some(summary.clone());
+            self.emit(WorkerEvent::PackSummary(summary));
         }
     }
 }
@@ -906,11 +1047,25 @@ async fn run_worker(
                         mode,
                         selection,
                         ram_allocation,
+                        keybinds_action,
                         repair,
                     } => {
                         state
-                            .handle_sync(path, mode, selection, ram_allocation, repair)
+                            .handle_sync(
+                                path,
+                                mode,
+                                selection,
+                                ram_allocation,
+                                keybinds_action,
+                                repair,
+                            )
                             .await;
+                    }
+                    UiCommand::ApplyPendingKeybindsOnly { path, mode } => {
+                        state.handle_pending_keybinds_only(path, mode, true).await;
+                    }
+                    UiCommand::DismissPendingKeybinds { path, mode } => {
+                        state.handle_pending_keybinds_only(path, mode, false).await;
                     }
                     UiCommand::RunDiagnostics { path, mode } => {
                         state.handle_run_diagnostics(path, mode).await;
