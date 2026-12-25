@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 use thiserror::Error;
 
 use crate::config::LOCKFILE_NAME;
@@ -109,6 +110,74 @@ pub struct DetectedLauncher {
 /// Minimum mtime difference (seconds) required to consider one launcher clearly more active than
 /// stale leftover marker files from another launcher in the same `.minecraft` directory.
 const STALE_LAUNCHER_DIFF_SECS: u64 = 60;
+
+/// Determina si una línea de comandos de proceso corresponde a una instancia activa del juego
+/// Minecraft (Vanilla, NeoForge, Forge, Fabric, Prism, Launcher Oficial o TLauncher), sin falsos
+/// positivos con launchers abiertos, IDEs ni instaladores de modloader (`--install-client`).
+#[must_use]
+pub fn is_minecraft_process_cmdline(process_name: &str, args: &[&str]) -> bool {
+    let lower_name = process_name.trim().to_ascii_lowercase();
+    let is_java = matches!(
+        lower_name.as_str(),
+        "java" | "javaw" | "java.exe" | "javaw.exe"
+    );
+    if !is_java {
+        return false;
+    }
+
+    let mut has_game_dir = false;
+    let mut has_access_token = false;
+    let mut has_asset_index = false;
+    let mut has_version = false;
+
+    for &arg in args {
+        if arg == "--install-client" || arg == "--installClient" {
+            return false;
+        }
+        if arg.contains("net.minecraft.client.main.Main")
+            || arg.contains("cpw.mods.bootstraplauncher.BootstrapLauncher")
+            || arg.contains("net.fabricmc.loader.impl.launch.knot.KnotClient")
+            || arg.contains("org.prismlauncher.EntryPoint")
+            || arg.contains("org.multimc.EntryPoint")
+        {
+            return true;
+        }
+        if arg == "--gameDir" {
+            has_game_dir = true;
+        } else if arg == "--accessToken" {
+            has_access_token = true;
+        } else if arg == "--assetIndex" {
+            has_asset_index = true;
+        } else if arg == "--version" {
+            has_version = true;
+        }
+    }
+
+    (has_game_dir && has_access_token) || (has_asset_index && has_version)
+}
+
+/// Comprueba si hay alguna instancia de Minecraft ejecutándose actualmente en el sistema.
+///
+/// Evita errores de archivos bloqueados (`mods/*.jar` en Windows) y evita que Minecraft pise
+/// `options.txt` al cerrarse si el jugador intenta actualizar mientras el juego está abierto.
+#[must_use]
+pub fn is_minecraft_running() -> bool {
+    let refresh = RefreshKind::nothing()
+        .with_processes(ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet));
+    let Ok(sys) = System::new_with_specifics(refresh) else {
+        return false;
+    };
+    sys.processes().values().any(|proc_info| {
+        let name = proc_info.name().to_string_lossy();
+        let owned_args: Vec<String> = proc_info
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        is_minecraft_process_cmdline(&name, &arg_refs)
+    })
+}
 
 /// Returns `true` if `path` is a Prism/MultiMC instance directory (`mmc-pack.json` or `instance.cfg`).
 #[must_use]
@@ -1778,5 +1847,70 @@ mod tests {
                 .any(|c| c["uid"] == "net.fabricmc.fabric-loader" && c["version"] == "0.16.10")
         );
         Ok(())
+    }
+
+    #[test]
+    fn detects_running_minecraft_jvm_without_false_positives() {
+        // Real NeoForge / Prism / Official / Fabric game processes -> true
+        assert!(is_minecraft_process_cmdline(
+            "javaw.exe",
+            &[
+                "javaw.exe",
+                "-Xmx4G",
+                "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "--launchTarget",
+                "forgeclient"
+            ]
+        ));
+        assert!(is_minecraft_process_cmdline(
+            "java",
+            &[
+                "/usr/bin/java",
+                "-Djava.library.path=/tmp",
+                "org.prismlauncher.EntryPoint"
+            ]
+        ));
+        assert!(is_minecraft_process_cmdline(
+            "java",
+            &[
+                "java",
+                "net.minecraft.client.main.Main",
+                "--version",
+                "1.21.1",
+                "--gameDir",
+                "/home/user/.minecraft"
+            ]
+        ));
+        assert!(is_minecraft_process_cmdline(
+            "java",
+            &[
+                "java",
+                "-Xmx4G",
+                "--gameDir",
+                "/tmp/mc",
+                "--accessToken",
+                "abc"
+            ]
+        ));
+
+        // Launchers, NeoForge installer, and unrelated Java apps -> false
+        assert!(!is_minecraft_process_cmdline(
+            "prismlauncher",
+            &["prismlauncher"]
+        ));
+        assert!(!is_minecraft_process_cmdline(
+            "java",
+            &[
+                "java",
+                "-jar",
+                "neoforge-installer.jar",
+                "--install-client",
+                "/tmp/.minecraft"
+            ]
+        ));
+        assert!(!is_minecraft_process_cmdline(
+            "java",
+            &["java", "-jar", "idea.jar", "--version", "2025"]
+        ));
     }
 }

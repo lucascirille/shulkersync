@@ -2046,6 +2046,9 @@ fn render_keybinds_preview_list(ui: &mut Ui, id_salt: &str, keybinds: &[Recommen
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             pill_badge(ui, &kb.display_key_name(), SHULKER_VIOLET_HOVER);
+                            if let Some(ctx_label) = kb.display_context_label() {
+                                pill_badge(ui, &ctx_label, PURPUR_MIST);
+                            }
                         });
                     });
                 }
@@ -2385,6 +2388,7 @@ mod tests {
                 value: "key.keyboard.i".to_string(),
                 label: "Nuevo Waypoint".to_string(),
                 group: "Xaero's Minimap".to_string(),
+                context: "world".to_string(),
             }],
             pending_changes: Some(2),
             has_existing_install: true,

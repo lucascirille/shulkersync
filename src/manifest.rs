@@ -857,9 +857,43 @@ pub struct RecommendedKeybind {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
 }
 
 impl RecommendedKeybind {
+    /// Etiqueta corta de ámbito de activación para contextos no globales (`gui`, `mount:*`),
+    /// para que el jugador entienda por qué dos acciones pueden compartir tecla sin chocar.
+    #[must_use]
+    pub fn display_context_label(&self) -> Option<String> {
+        let ctx = self.context.trim().to_ascii_lowercase();
+        if ctx.is_empty() || ctx == "world" || ctx == "universal" {
+            return None;
+        }
+        if ctx == "gui" {
+            return Some("Menú / Inventario".to_string());
+        }
+        if let Some(mount) = ctx.strip_prefix("mount:") {
+            let label = match mount {
+                "horse" => "Montado: Caballo".to_string(),
+                "dragon" => "Montado: Dragón".to_string(),
+                "ship" => "En barco".to_string(),
+                other if !other.is_empty() => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            format!("Montado: {}{}", first.to_uppercase(), chars.as_str())
+                        }
+                        None => return None,
+                    }
+                }
+                _ => return None,
+            };
+            return Some(label);
+        }
+        None
+    }
+
     /// Etiqueta legible para la UI (usa `label` del manifiesto o deriva un nombre limpio desde `key`).
     #[must_use]
     pub fn display_label(&self) -> String {
@@ -1909,6 +1943,40 @@ mod tests {
         assert_eq!(selection.category_counts(FileCategory::ClientMod, &paths), (1, 3));
         assert!(selection.is_file_enabled("mods/sodium.jar", FileCategory::ClientMod));
         assert!(!selection.is_file_enabled("mods/xaerominimap.jar", FileCategory::ClientMod));
+    }
+
+    #[test]
+    fn formats_keybind_context_labels_cleanly() {
+        let make = |context: &str| RecommendedKeybind {
+            key: "key_key.test".to_string(),
+            value: "key.keyboard.x".to_string(),
+            label: "Test".to_string(),
+            group: "Mod".to_string(),
+            context: context.to_string(),
+        };
+        assert_eq!(make("").display_context_label(), None);
+        assert_eq!(make("world").display_context_label(), None);
+        assert_eq!(make("universal").display_context_label(), None);
+        assert_eq!(
+            make("gui").display_context_label().as_deref(),
+            Some("Menú / Inventario")
+        );
+        assert_eq!(
+            make("mount:horse").display_context_label().as_deref(),
+            Some("Montado: Caballo")
+        );
+        assert_eq!(
+            make("mount:dragon").display_context_label().as_deref(),
+            Some("Montado: Dragón")
+        );
+        assert_eq!(
+            make("mount:ship").display_context_label().as_deref(),
+            Some("En barco")
+        );
+        assert_eq!(
+            make("mount:mech").display_context_label().as_deref(),
+            Some("Montado: Mech")
+        );
     }
 
     #[test]

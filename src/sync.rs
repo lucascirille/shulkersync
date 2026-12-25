@@ -1441,18 +1441,21 @@ mod tests {
             value: "key.keyboard.i".to_string(),
             label: "Nuevo Waypoint".to_string(),
             group: "Xaero's Minimap".to_string(),
+            context: String::new(),
         };
         let kb_mute = RecommendedKeybind {
             key: "key_key.mute_microphone".to_string(),
             value: "key.keyboard.caps.lock".to_string(),
             label: "Mutear micrófono".to_string(),
             group: "Simple Voice Chat".to_string(),
+            context: String::new(),
         };
         let kb_new_mod = RecommendedKeybind {
             key: "key_key.curios.open.desc".to_string(),
             value: "key.keyboard.k".to_string(),
             label: "Abrir Curios".to_string(),
             group: "Curios".to_string(),
+            context: String::new(),
         };
 
         let mut manifest = make_manifest("https://example.invalid", vec![], vec![]);

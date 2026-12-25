@@ -465,12 +465,14 @@ mod tests {
                 value: "key.keyboard.i".to_string(),
                 label: "Nuevo Waypoint".to_string(),
                 group: "Xaero's Minimap".to_string(),
+                context: String::new(),
             },
             RecommendedKeybind {
                 key: "key_key.mute_microphone".to_string(),
                 value: "key.keyboard.n".to_string(),
                 label: "Mutear micrófono".to_string(),
                 group: "Simple Voice Chat".to_string(),
+                context: String::new(),
             },
         ];
 
@@ -510,12 +512,14 @@ mod tests {
                 value: "key.keyboard.i".to_string(),
                 label: "Nuevo Waypoint".to_string(),
                 group: "Xaero's Minimap".to_string(),
+                context: String::new(),
             },
             RecommendedKeybind {
                 key: "key_key.corpse.death_history".to_string(),
                 value: "key.keyboard.minus".to_string(),
                 label: "Historial de muertes".to_string(),
                 group: "Corpse".to_string(),
+                context: String::new(),
             },
         ];
         let updated = apply_keybinds_in_options_txt(dir.path(), "1.21.1", &delta)?;

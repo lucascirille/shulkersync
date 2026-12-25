@@ -24,7 +24,8 @@ use shulkersync::diagnostics::{DiagnosticContext, collect_and_upload_diagnostics
 use shulkersync::java::ensure_java;
 use shulkersync::launcher::{
     LauncherMode, ResolvedLauncherTarget, check_tlauncher_untracked_mods_warning,
-    prepare_launcher_target, resolve_launcher_target, resolve_prism_game_dir,
+    is_minecraft_running, prepare_launcher_target, resolve_launcher_target,
+    resolve_prism_game_dir,
 };
 use shulkersync::manifest::{
     Manifest, OptionalSelection, build_http_client, fetch_manifest, validate_http_url,
@@ -503,6 +504,14 @@ impl WorkerState {
         keybinds_action: KeybindsAction,
         repair: bool,
     ) {
+        if is_minecraft_running() {
+            self.emit(WorkerEvent::Error(
+                "Minecraft está abierto en este momento. Cerrá el juego por completo y volvé a intentarlo para evitar archivos bloqueados o que se pierdan tus controles."
+                    .to_string(),
+            ));
+            return;
+        }
+
         let manifest = match self.cached_manifest.clone() {
             Some(m) => m,
             None => match self.fetch_and_cache_manifest(false).await {
@@ -893,6 +902,13 @@ impl WorkerState {
         let pending = compute_pending_keybinds(&manifest, prev_lock.as_ref());
         if !pending.is_empty() {
             if apply_to_options {
+                if is_minecraft_running() {
+                    self.emit(WorkerEvent::Error(
+                        "Minecraft está abierto en este momento. Cerrá el juego por completo antes de aplicar los controles recomendados (si está abierto, Minecraft sobrescribirá options.txt al cerrarse)."
+                            .to_string(),
+                    ));
+                    return;
+                }
                 match apply_keybinds_in_options_txt(
                     &resolved.game_dir,
                     &manifest.minecraft.version,
