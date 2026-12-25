@@ -778,6 +778,7 @@ impl WorkerState {
         }
         match sync_resource_packs_in_options_txt(
             &resolved.game_dir,
+            &manifest.minecraft.version,
             &enabled_rp_paths,
             &removed_rp_paths,
         ) {
@@ -805,7 +806,11 @@ impl WorkerState {
         let pending_keybinds = compute_pending_keybinds(manifest, previous_lockfile);
         match keybinds_action {
             KeybindsAction::ApplyPending if !pending_keybinds.is_empty() => {
-                match apply_keybinds_in_options_txt(&resolved.game_dir, &pending_keybinds) {
+                match apply_keybinds_in_options_txt(
+                    &resolved.game_dir,
+                    &manifest.minecraft.version,
+                    &pending_keybinds,
+                ) {
                     Ok(KeybindsSyncOutcome::Created { applied }) => {
                         self.emit(WorkerEvent::Log(format!(
                             "options.txt creado con {} control(es) recomendado(s) sin conflictos.",
@@ -888,7 +893,11 @@ impl WorkerState {
         let pending = compute_pending_keybinds(&manifest, prev_lock.as_ref());
         if !pending.is_empty() {
             if apply_to_options {
-                match apply_keybinds_in_options_txt(&resolved.game_dir, &pending) {
+                match apply_keybinds_in_options_txt(
+                    &resolved.game_dir,
+                    &manifest.minecraft.version,
+                    &pending,
+                ) {
                     Ok(KeybindsSyncOutcome::Created { applied })
                     | Ok(KeybindsSyncOutcome::Updated { applied }) => {
                         self.emit(WorkerEvent::Log(format!(
