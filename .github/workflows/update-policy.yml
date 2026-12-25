@@ -1,0 +1,85 @@
+name: Update Release Policy (update.json)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "release-policy.json"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to patch (defaults to release-policy.json)"
+        required: false
+        default: ""
+        type: string
+      min_required_version:
+        description: "Minimum required version (use 'none' to clear and make optional)"
+        required: false
+        default: ""
+        type: string
+      notes:
+        description: "Short release notes shown in ShulkerSync update banner"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  patch-update-json:
+    name: Patch update.json on GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download, patch, and re-upload update.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MIN_REQ: ${{ inputs.min_required_version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+
+          TAG="${INPUT_TAG:-$(jq -r '.tag // ""' release-policy.json)}"
+          if [[ -z "$TAG" ]]; then
+            echo "ERROR: tag is empty in both workflow input and release-policy.json" >&2
+            exit 1
+          fi
+
+          if [[ "$INPUT_MIN_REQ" == "none" ]]; then
+            MIN_REQ=""
+          elif [[ -n "$INPUT_MIN_REQ" ]]; then
+            MIN_REQ="$INPUT_MIN_REQ"
+          else
+            MIN_REQ="$(jq -r '.min_required_version // ""' release-policy.json)"
+          fi
+
+          if [[ -n "$INPUT_NOTES" ]]; then
+            NOTES="$INPUT_NOTES"
+          else
+            NOTES="$(jq -r '.notes // ""' release-policy.json)"
+          fi
+
+          gh release download "$TAG" --pattern update.json --repo "$REPO" --output update.orig.json
+
+          jq \
+            --arg min_req "$MIN_REQ" \
+            --arg notes "$NOTES" \
+            '
+            .notes = $notes
+            | if ($min_req | length) > 0 then
+                .min_required_version = $min_req
+              else
+                del(.min_required_version)
+              end
+            ' update.orig.json > update.json
+
+          cat update.json
+
+          gh release upload "$TAG" update.json --repo "$REPO" --clobber
