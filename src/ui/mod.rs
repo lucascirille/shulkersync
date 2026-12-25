@@ -180,6 +180,9 @@ pub struct ShulkerSyncApp {
     progress: f32,
     is_busy: bool,
     is_synced: bool,
+    last_sync_was_update: bool,
+    last_sync_was_repair: bool,
+    sync_completed_notice: Option<(String, String)>,
     folder_dialog_open: bool,
 
     warnings: Vec<String>,
@@ -304,6 +307,9 @@ impl ShulkerSyncApp {
             progress: 0.0,
             is_busy: false,
             is_synced: false,
+            last_sync_was_update: false,
+            last_sync_was_repair: false,
+            sync_completed_notice: None,
             folder_dialog_open: false,
             warnings: Vec::new(),
             last_error: None,
@@ -460,6 +466,41 @@ impl ShulkerSyncApp {
                     "Sincronización completa: {downloaded} descargados, {deleted} eliminados, \
                      {preserved} preservados, {unchanged} sin cambios."
                 ));
+
+                let server_name = self
+                    .pack_summary
+                    .as_ref()
+                    .map_or("el servidor", |s| s.server_name.as_str())
+                    .to_string();
+                let launcher_version_id = self
+                    .pack_summary
+                    .as_ref()
+                    .map(|s| s.modloader.launcher_version_id(&s.minecraft_version))
+                    .unwrap_or_default();
+
+                let title = if self.last_sync_was_repair {
+                    "Reparación completada al 100% — ¡Ya podés jugar!".to_string()
+                } else if self.last_sync_was_update {
+                    "Actualización completada al 100% — ¡Ya podés jugar!".to_string()
+                } else {
+                    "Instalación completada al 100% — ¡Ya podés jugar!".to_string()
+                };
+                let subtitle = match self.effective_mode() {
+                    LauncherMode::PrismInstance => format!(
+                        "Todo está sincronizado. Abrí Prism Launcher y ejecutá la instancia \"{server_name}\" para entrar al servidor."
+                    ),
+                    LauncherMode::Standard => format!(
+                        "Todo está sincronizado. Abrí el Launcher Oficial de Minecraft y elegí el perfil \"{server_name}\" para entrar."
+                    ),
+                    LauncherMode::TLauncher => format!(
+                        "Todo está sincronizado. Abrí TLauncher con la versión \"{launcher_version_id}\" para entrar al servidor."
+                    ),
+                    LauncherMode::Generic => format!(
+                        "Todo quedó sincronizado para \"{server_name}\". Ya podés abrir tu launcher y entrar al servidor."
+                    ),
+                };
+                self.sync_completed_notice = Some((title, subtitle));
+
                 if let Some(summary) = &mut self.pack_summary {
                     summary.pending_changes = Some(0);
                     summary.has_existing_install = true;
@@ -468,6 +509,7 @@ impl ShulkerSyncApp {
             WorkerEvent::Error(message) => {
                 self.is_busy = false;
                 self.is_synced = false;
+                self.sync_completed_notice = None;
                 self.last_error = Some(message.clone());
                 self.status_text = "Se produjo un error durante la operación".to_string();
                 self.push_log(format!("[ERROR] {message}"));
@@ -509,6 +551,7 @@ impl ShulkerSyncApp {
         self.target_dir_input = path.display().to_string();
         self.target_dir = Some(path);
         self.warnings.clear();
+        self.sync_completed_notice = None;
         self.persist_preferences();
         if self.has_manifest_url {
             self.request_remote_check();
@@ -521,6 +564,7 @@ impl ShulkerSyncApp {
         self.target_dir_input = candidate.path.display().to_string();
         self.target_dir = Some(candidate.path.clone());
         self.warnings.clear();
+        self.sync_completed_notice = None;
         self.persist_preferences();
         if self.has_manifest_url {
             self.request_remote_check();
@@ -555,6 +599,12 @@ impl ShulkerSyncApp {
         self.is_synced = false;
         self.last_error = None;
         self.warnings.clear();
+        self.sync_completed_notice = None;
+        self.last_sync_was_update = self
+            .pack_summary
+            .as_ref()
+            .is_some_and(|s| s.has_existing_install);
+        self.last_sync_was_repair = repair;
         self.progress = 0.0;
         self.status_text = if repair {
             "Verificando integridad de archivos...".to_string()
@@ -1234,8 +1284,8 @@ impl ShulkerSyncApp {
             );
             ui.label(
                 RichText::new(
-                    "Los archivos obligatorios del servidor se sincronizan siempre. \
-                     Desplegá cada sección para elegir elementos individuales o activar todos:",
+                    "Estas opciones no son obligatorias, pero mejoran mucho la experiencia de juego. \
+                     Elegí las que más te gusten:",
                 )
                 .small()
                 .color(PURPUR_MIST),
@@ -1675,7 +1725,31 @@ impl ShulkerSyncApp {
         }
     }
 
-    fn render_alerts(&self, ui: &mut Ui) {
+    fn render_alerts(&mut self, ui: &mut Ui) {
+        if let Some((title, subtitle)) = self.sync_completed_notice.clone() {
+            let mut dismiss = false;
+            banner_frame(ENDER_EMERALD).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(title).strong().color(ENDER_EMERALD));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(subtitle).small().color(END_PEARL));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+            if dismiss {
+                self.sync_completed_notice = None;
+            }
+        }
+
         for warning in &self.warnings {
             banner_frame(CHORUS_AMBER).show(ui, |ui| {
                 ui.label(
