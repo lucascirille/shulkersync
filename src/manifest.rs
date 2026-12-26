@@ -913,52 +913,58 @@ impl RecommendedKeybind {
     /// Formatea un código de tecla de Minecraft (ej. `key.keyboard.caps.lock`) en texto legible.
     #[must_use]
     pub fn display_key_name(&self) -> String {
-        let raw = self.value.trim();
-        let (base, modifier) = match raw.split_once(':') {
-            Some((b, m)) => (b, Some(m)),
-            None => (raw, None),
-        };
-        let key_part = if let Some(kbd) = base.strip_prefix("key.keyboard.") {
-            match kbd {
-                "unknown" => "Sin asignar".to_string(),
-                "caps.lock" => "Bloq Mayús".to_string(),
-                "minus" => "-".to_string(),
-                "equal" => "=".to_string(),
-                "semicolon" => ";".to_string(),
-                "apostrophe" => "'".to_string(),
-                "comma" => ",".to_string(),
-                "period" => ".".to_string(),
-                "slash" => "/".to_string(),
-                "backslash" => "\\".to_string(),
-                "left.bracket" => "[".to_string(),
-                "right.bracket" => "]".to_string(),
-                "grave.accent" => "`".to_string(),
-                "space" => "Espacio".to_string(),
-                "left.shift" => "Shift Izq.".to_string(),
-                "right.shift" => "Shift Der.".to_string(),
-                "left.control" => "Ctrl Izq.".to_string(),
-                "right.control" => "Ctrl Der.".to_string(),
-                "left.alt" => "Alt Izq.".to_string(),
-                "right.alt" => "Alt Der.".to_string(),
-                other => other.replace('.', " ").to_uppercase(),
-            }
-        } else if let Some(mouse) = base.strip_prefix("key.mouse.") {
-            match mouse {
-                "left" => "Clic Izq.".to_string(),
-                "right" => "Clic Der.".to_string(),
-                "middle" => "Clic Medio".to_string(),
-                other => format!("Mouse {other}"),
-            }
-        } else {
-            base.to_string()
-        };
+        format_minecraft_key_code(&self.value)
+    }
+}
 
-        match modifier {
-            Some(m) if !m.is_empty() && key_part != "Sin asignar" => {
-                format!("{} + {key_part}", m.to_uppercase())
-            }
-            _ => key_part,
+/// Formatea cualquier código de tecla de `options.txt` (ej. `key.keyboard.caps.lock`) en texto legible.
+#[must_use]
+pub fn format_minecraft_key_code(raw_code: &str) -> String {
+    let raw = raw_code.trim();
+    let (base, modifier) = match raw.split_once(':') {
+        Some((b, m)) => (b, Some(m)),
+        None => (raw, None),
+    };
+    let key_part = if let Some(kbd) = base.strip_prefix("key.keyboard.") {
+        match kbd {
+            "unknown" => "Sin asignar".to_string(),
+            "caps.lock" => "Bloq Mayús".to_string(),
+            "minus" => "-".to_string(),
+            "equal" => "=".to_string(),
+            "semicolon" => ";".to_string(),
+            "apostrophe" => "'".to_string(),
+            "comma" => ",".to_string(),
+            "period" => ".".to_string(),
+            "slash" => "/".to_string(),
+            "backslash" => "\\".to_string(),
+            "left.bracket" => "[".to_string(),
+            "right.bracket" => "]".to_string(),
+            "grave.accent" => "`".to_string(),
+            "space" => "Espacio".to_string(),
+            "left.shift" => "Shift Izq.".to_string(),
+            "right.shift" => "Shift Der.".to_string(),
+            "left.control" => "Ctrl Izq.".to_string(),
+            "right.control" => "Ctrl Der.".to_string(),
+            "left.alt" => "Alt Izq.".to_string(),
+            "right.alt" => "Alt Der.".to_string(),
+            other => other.replace('.', " ").to_uppercase(),
         }
+    } else if let Some(mouse) = base.strip_prefix("key.mouse.") {
+        match mouse {
+            "left" => "Clic Izq.".to_string(),
+            "right" => "Clic Der.".to_string(),
+            "middle" => "Clic Medio".to_string(),
+            other => format!("Mouse {other}"),
+        }
+    } else {
+        base.to_string()
+    };
+
+    match modifier {
+        Some(m) if !m.is_empty() && key_part != "Sin asignar" => {
+            format!("{} + {key_part}", m.to_uppercase())
+        }
+        _ => key_part,
     }
 }
 

@@ -41,6 +41,8 @@ pub const DRAGON_ROSE: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 pub const CARD_RADIUS: u8 = 10;
 pub const CONTROL_RADIUS: u8 = 8;
 pub const PILL_RADIUS: u8 = 12;
+/// Ancho máximo de la columna principal para mantener legibilidad cómoda en pantallas anchas.
+pub const MAX_CONTENT_WIDTH: f32 = 780.0;
 
 /// Visual state reflected subtly by the Shulker Box vector emblem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,15 +138,56 @@ pub fn card_frame() -> Frame {
         .inner_margin(Margin::symmetric(16, 14))
 }
 
-/// Tinted banner container for conditional updates, warnings, or errors.
+/// Mezcla linealmente dos colores opacos para tintar superficies oscuras sin sangrado del fondo.
+#[must_use]
+fn blend_rgb(base: Color32, tint: Color32, weight: f32) -> Color32 {
+    let w = weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    let r = (f32::from(base.r()) * inv + f32::from(tint.r()) * w).round() as u8;
+    let g = (f32::from(base.g()) * inv + f32::from(tint.g()) * w).round() as u8;
+    let b = (f32::from(base.b()) * inv + f32::from(tint.b()) * w).round() as u8;
+    Color32::from_rgb(r, g, b)
+}
+
+/// Tinted banner container with an opaque dark base so background glow never washes out text.
 pub fn banner_frame(accent: Color32) -> Frame {
-    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
-    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140);
+    let fill = blend_rgb(PURPUR_DARK, accent, 0.10);
+    let border = blend_rgb(SHULKER_SHELL, accent, 0.45);
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin {
+            left: 16,
+            right: 14,
+            top: 10,
+            bottom: 10,
+        })
+}
+
+/// Renders a high-contrast callout banner with an opaque tinted surface and a crisp left accent bar.
+pub fn show_banner(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    let response = banner_frame(accent).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        add_contents(ui);
+    });
+
+    let rect = response.response.rect;
+    if rect.height() > 14.0 {
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 4.0, rect.top() + 6.0),
+            Pos2::new(rect.left() + 7.5, rect.bottom() - 6.0),
+        );
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(2), accent);
+    }
+}
+
+/// Grounded dark frame for the sticky bottom action bar.
+pub fn sticky_footer_frame() -> Frame {
+    Frame::new()
+        .fill(PURPUR_DARK)
+        .inner_margin(Margin::symmetric(16, 12))
 }
 
 /// Primary Shulker Violet action button with generous vertical padding and hover/active feedback.
@@ -206,6 +249,56 @@ pub fn pill_badge(ui: &mut Ui, text: &str, accent: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(12.0).strong().color(accent));
         });
+}
+
+/// Draws a crisp anti-aliased vector heart using `egui::Painter` (no Unicode glyph dependency).
+pub fn draw_heart(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _response) = ui.allocate_exact_size(Vec2::new(size, size), Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = size * 0.255;
+
+    let left_lobe = Pos2::new(c.x - r * 0.92, c.y - r * 0.42);
+    let right_lobe = Pos2::new(c.x + r * 0.92, c.y - r * 0.42);
+    painter.circle_filled(left_lobe, r, color);
+    painter.circle_filled(right_lobe, r, color);
+
+    let body = vec![
+        Pos2::new(c.x - r * 1.84, c.y - r * 0.05),
+        Pos2::new(c.x, c.y - r * 0.52),
+        Pos2::new(c.x + r * 1.84, c.y - r * 0.05),
+        Pos2::new(c.x, c.y + r * 1.82),
+    ];
+    painter.add(egui::Shape::convex_polygon(body, color, Stroke::NONE));
+}
+
+/// Renders the discrete footer creator signature flush-right alongside the application version.
+pub fn draw_creator_signature(ui: &mut Ui, app_name: &str, version: &str) {
+    let subtle = Color32::from_rgba_unmultiplied(
+        PURPUR_MIST.r(),
+        PURPUR_MIST.g(),
+        PURPUR_MIST.b(),
+        200,
+    );
+    let divider = Color32::from_rgba_unmultiplied(
+        PURPUR_MIST.r(),
+        PURPUR_MIST.g(),
+        PURPUR_MIST.b(),
+        110,
+    );
+
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new(format!("{app_name} v{version}"))
+                .small()
+                .color(PURPUR_MIST),
+        );
+        ui.label(RichText::new("|").small().color(divider));
+        ui.label(RichText::new("· enjoy").small().color(subtle));
+        draw_heart(ui, 11.0, DRAGON_ROSE);
+        ui.label(RichText::new("By: Neit").small().color(subtle));
+    });
 }
 
 /// Draws a crisp vector chevron (`>` when collapsed, `v` when expanded) without relying on Unicode glyphs.

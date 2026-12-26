@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::fs_util::write_atomic_sync;
-use crate::manifest::RecommendedKeybind;
+use crate::manifest::{RecommendedKeybind, format_minecraft_key_code};
 
 pub const OPTIONS_TXT_FILE_NAME: &str = "options.txt";
 const RESOURCE_PACKS_PREFIX: &str = "resourcePacks:";
@@ -331,6 +331,127 @@ pub fn apply_keybinds_in_options_txt(
     Ok(KeybindsSyncOutcome::Updated { applied })
 }
 
+/// Detalle de una tecla existente en `options.txt` que se sobrescribirá o chocará al aplicar
+/// las teclas recomendadas del servidor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeybindConflict {
+    pub key: String,
+    pub action_label: String,
+    pub action_group: String,
+    /// Tecla que tenía asignada esta misma función en `options.txt` (si era diferente).
+    pub current_key: Option<String>,
+    /// Nueva tecla recomendada que se va a escribir.
+    pub new_key: String,
+    /// Otras funciones del usuario (fuera del pack recomendado) que ya usaban esa misma tecla física.
+    pub colliding_actions: Vec<String>,
+}
+
+/// Analiza `<game_dir>/options.txt` (solo lectura) para informar al jugador qué teclas
+/// personalizadas se sobrescribirían o chocarían antes de confirmar "Aplicar recomendadas".
+#[must_use]
+pub fn preview_keybind_conflicts(
+    game_dir: &Path,
+    keybinds: &[RecommendedKeybind],
+) -> Vec<KeybindConflict> {
+    if keybinds.is_empty() {
+        return Vec::new();
+    }
+    let path = game_dir.join(OPTIONS_TXT_FILE_NAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+
+    let mut existing: HashMap<String, String> = HashMap::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((k, v)) = line.split_once(':')
+            && k.starts_with("key_")
+        {
+            existing.insert(k.to_string(), v.trim().to_string());
+        }
+    }
+
+    let recommended_keys: HashSet<&str> = keybinds.iter().map(|kb| kb.key.as_str()).collect();
+    let mut conflicts = Vec::new();
+
+    for kb in keybinds {
+        let target_val = kb.value.trim();
+        // Si esta tecla ya tiene exactamente el valor recomendado en `options.txt`, aplicarla no
+        // realiza ningún cambio ni introduce un nuevo choque (evita falsos positivos tras confirmar).
+        if existing
+            .get(&kb.key)
+            .is_some_and(|cur| cur.as_str() == target_val)
+        {
+            continue;
+        }
+        let current_key = existing
+            .get(&kb.key)
+            .map(|cur| format_minecraft_key_code(cur));
+
+        let mut colliding_actions: Vec<String> = Vec::new();
+        if target_val != "key.keyboard.unknown" && !target_val.is_empty() {
+            for (other_key, other_val) in &existing {
+                if other_key != &kb.key
+                    && !recommended_keys.contains(other_key.as_str())
+                    && other_val == target_val
+                {
+                    colliding_actions.push(friendly_key_action_name(other_key));
+                }
+            }
+            colliding_actions.sort();
+            colliding_actions.dedup();
+        }
+
+        if current_key.is_some() || !colliding_actions.is_empty() {
+            conflicts.push(KeybindConflict {
+                key: kb.key.clone(),
+                action_label: kb.display_label(),
+                action_group: kb.group.clone(),
+                current_key,
+                new_key: kb.display_key_name(),
+                colliding_actions,
+            });
+        }
+    }
+
+    conflicts
+}
+
+/// Traduce IDs estándar de controles de Minecraft en `options.txt` a nombres entendibles en español.
+fn friendly_key_action_name(raw_key: &str) -> String {
+    match raw_key {
+        "key_key.forward" => "Avanzar".to_string(),
+        "key_key.back" => "Retroceder".to_string(),
+        "key_key.left" => "Izquierda".to_string(),
+        "key_key.right" => "Derecha".to_string(),
+        "key_key.jump" => "Saltar".to_string(),
+        "key_key.sneak" => "Agacharse".to_string(),
+        "key_key.sprint" => "Correr".to_string(),
+        "key_key.inventory" => "Inventario".to_string(),
+        "key_key.swapOffhand" => "Cambiar de mano".to_string(),
+        "key_key.drop" => "Soltar ítem".to_string(),
+        "key_key.use" => "Usar ítem / Colocar bloque".to_string(),
+        "key_key.attack" => "Atacar / Romper".to_string(),
+        "key_key.pickItem" => "Elegir bloque".to_string(),
+        "key_key.chat" => "Abrir chat".to_string(),
+        "key_key.command" => "Abrir comando".to_string(),
+        "key_key.playerlist" => "Lista de jugadores".to_string(),
+        "key_key.togglePerspective" => "Cambiar cámara".to_string(),
+        "key_key.screenshot" => "Captura de pantalla".to_string(),
+        "key_key.fullscreen" => "Pantalla completa".to_string(),
+        "key_key.advancements" => "Logros / Avances".to_string(),
+        "key_key.socialInteractions" => "Interacciones sociales".to_string(),
+        other => {
+            let stripped = other
+                .strip_prefix("key_key.")
+                .or_else(|| other.strip_prefix("key_gui."))
+                .or_else(|| other.strip_prefix("key_"))
+                .unwrap_or(other);
+            stripped.replace(['.', '_'], " ")
+        }
+    }
+}
+
 fn dedup_ordered(iter: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -549,6 +670,51 @@ mod tests {
             )
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn previews_overwritten_and_colliding_user_keybinds() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join(OPTIONS_TXT_FILE_NAME),
+            concat!(
+                "version:3955\n",
+                "key_gui.xaero_new_waypoint:key.keyboard.b\n",
+                "key_key.inventory:key.keyboard.i\n",
+                "key_key.jump:key.keyboard.space\n",
+            ),
+        )?;
+
+        let recommended = vec![
+            RecommendedKeybind {
+                key: "key_gui.xaero_new_waypoint".to_string(),
+                value: "key.keyboard.i".to_string(),
+                label: "Crear marca (waypoint)".to_string(),
+                group: "Xaero's Minimap".to_string(),
+                context: "world".to_string(),
+            },
+            RecommendedKeybind {
+                key: "key_key.corpse.death_history".to_string(),
+                value: "key.keyboard.minus".to_string(),
+                label: "Historial de muertes".to_string(),
+                group: "Corpse".to_string(),
+                context: "world".to_string(),
+            },
+        ];
+
+        let conflicts = preview_keybind_conflicts(dir.path(), &recommended);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].action_label, "Crear marca (waypoint)");
+        assert_eq!(conflicts[0].current_key.as_deref(), Some("B"));
+        assert_eq!(conflicts[0].new_key, "I");
+        assert_eq!(conflicts[0].colliding_actions, vec!["Inventario".to_string()]);
+
+        // Una vez confirmadas y aplicadas las recomendadas, volver a consultar no debe reportar choques
+        // porque ya coinciden con `options.txt` y aplicar de nuevo no sobrescribiría nada.
+        apply_keybinds_in_options_txt(dir.path(), "1.21.1", &recommended)?;
+        let after_apply = preview_keybind_conflicts(dir.path(), &recommended);
+        assert!(after_apply.is_empty());
         Ok(())
     }
 }

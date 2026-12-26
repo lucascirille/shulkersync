@@ -9,8 +9,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use egui::{
-    Button, CentralPanel, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, Ui, Vec2,
+    Button, CentralPanel, ComboBox, CornerRadius, Frame, Margin, Panel, RichText, ScrollArea,
+    Stroke, TextEdit, Ui, Vec2,
 };
 use tokio::sync::mpsc;
 
@@ -27,13 +27,15 @@ use crate::memory::{
     MIN_MAX_RAM_MB, MIN_SELECTABLE_RAM_MB, RAM_STEP_MB, RamAllocation, SystemMemoryInfo,
     format_gb_label,
 };
+use crate::options_txt::KeybindConflict;
 use crate::ping::ServerStatus;
 use crate::updater::is_self_update_managed_externally;
 use crate::ui::theme::{
     CHORUS_AMBER, CONTROL_RADIUS, DRAGON_ROSE, END_PEARL, END_VOID, ENDER_EMERALD, EmblemState,
-    PURPUR_ELEVATED, PURPUR_MIST, SHULKER_SHELL, SHULKER_VIOLET, SHULKER_VIOLET_HOVER,
-    banner_frame, card_frame, draw_chevron, draw_end_particles_background, draw_shulker_emblem,
-    pill_badge, primary_button, secondary_button, shulker_progress_bar,
+    MAX_CONTENT_WIDTH, PURPUR_ELEVATED, PURPUR_MIST, SHULKER_SHELL, SHULKER_VIOLET,
+    SHULKER_VIOLET_HOVER, card_frame, draw_chevron, draw_creator_signature,
+    draw_end_particles_background, draw_shulker_emblem, pill_badge, primary_button,
+    secondary_button, show_banner, shulker_progress_bar, sticky_footer_frame,
 };
 
 const MAX_LOG_LINES: usize = 500;
@@ -62,10 +64,11 @@ pub struct OptionalFileItem {
 }
 
 /// Política solicitada por la UI para los controles recomendados pendientes durante una sincronización.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum KeybindsAction {
-    /// Aplica únicamente las teclas pendientes en `options.txt` y las registra en `.shulkersync.lock.json`.
-    ApplyPending,
+    /// Aplica las teclas pendientes seleccionadas (o todas si `selected_keys` es `None`) en
+    /// `options.txt` y registra el conjunto completo pendiente en `.shulkersync.lock.json`.
+    ApplyPending { selected_keys: Option<Vec<String>> },
     /// Conserva `options.txt` intacto y registra las teclas pendientes como vistas/descartadas en `.shulkersync.lock.json`.
     DismissPending,
     /// No modifica `options.txt` ni el historial de teclas.
@@ -84,8 +87,10 @@ pub struct PackSummary {
     pub available_optional_categories: Vec<FileCategory>,
     pub optional_groups: Vec<OptionalGroup>,
     pub optional_files: Vec<OptionalFileItem>,
-    pub recommended_keybinds_total: usize,
+    pub recommended_keybinds: Vec<RecommendedKeybind>,
+    pub recommended_keybind_conflicts: Vec<KeybindConflict>,
     pub pending_keybinds: Vec<RecommendedKeybind>,
+    pub pending_keybind_conflicts: Vec<KeybindConflict>,
     pub pending_changes: Option<usize>,
     pub has_existing_install: bool,
 }
@@ -109,6 +114,17 @@ pub enum UiCommand {
     ApplyPendingKeybindsOnly {
         path: PathBuf,
         mode: LauncherMode,
+        selected_keys: Vec<String>,
+    },
+    PreviewKeybindConflicts {
+        path: PathBuf,
+        mode: LauncherMode,
+        selected_keys: Vec<String>,
+    },
+    ApplyAllRecommendedKeybinds {
+        path: PathBuf,
+        mode: LauncherMode,
+        selected_keys: Vec<String>,
     },
     DismissPendingKeybinds {
         path: PathBuf,
@@ -133,6 +149,12 @@ pub enum WorkerEvent {
     ServerStatus(ServerStatus),
     DiagnosticUploaded(UploadedDiagnostic),
     DiagnosticError(String),
+    KeybindConflictsPreview(Vec<KeybindConflict>),
+    KeybindsApplied {
+        applied: usize,
+        unchanged: bool,
+    },
+    KeybindsError(String),
     Done {
         downloaded: usize,
         deleted: usize,
@@ -160,8 +182,12 @@ pub struct ShulkerSyncApp {
     mode_override: Option<LauncherMode>,
     optional_selection: OptionalSelection,
     expanded_categories: HashSet<FileCategory>,
-    apply_recommended_keybinds: bool,
+    excluded_keybinds: HashSet<String>,
     expanded_keybinds: bool,
+    confirm_apply_keybinds: Option<Vec<KeybindConflict>>,
+    previewing_keybind_conflicts: bool,
+    keybinds_notice: Option<(String, String)>,
+    keybinds_error: Option<String>,
     system_memory: SystemMemoryInfo,
     manage_launcher_ram: bool,
     selected_ram: RamAllocation,
@@ -289,8 +315,12 @@ impl ShulkerSyncApp {
             mode_override,
             optional_selection,
             expanded_categories: HashSet::new(),
-            apply_recommended_keybinds: true,
+            excluded_keybinds: HashSet::new(),
             expanded_keybinds: false,
+            confirm_apply_keybinds: None,
+            previewing_keybind_conflicts: false,
+            keybinds_notice: None,
+            keybinds_error: None,
             system_memory,
             manage_launcher_ram,
             selected_ram,
@@ -402,10 +432,8 @@ impl ShulkerSyncApp {
                 let keybinds_state_changed = prev_install_state.as_ref()
                     != Some(&(summary.has_existing_install, summary.pending_keybinds.clone()));
                 if keybinds_state_changed {
-                    // Primera instalación: tildado por defecto (recomendado, opcional).
-                    // Instalación existente con teclas nuevas: destildado por defecto para no sorprender al jugador.
-                    self.apply_recommended_keybinds =
-                        !summary.has_existing_install && !summary.pending_keybinds.is_empty();
+                    self.excluded_keybinds.clear();
+                    self.confirm_apply_keybinds = None;
                 }
 
                 self.last_error = None;
@@ -450,6 +478,39 @@ impl ShulkerSyncApp {
                 self.diagnostic_result = None;
                 self.diagnostic_error = Some(message.clone());
                 self.push_log(format!("[DIAG] {message}"));
+            }
+            WorkerEvent::KeybindConflictsPreview(conflicts) => {
+                self.previewing_keybind_conflicts = false;
+                self.confirm_apply_keybinds = Some(conflicts);
+            }
+            WorkerEvent::KeybindsApplied { applied, unchanged } => {
+                self.is_busy = false;
+                self.confirm_apply_keybinds = None;
+                self.previewing_keybind_conflicts = false;
+                self.keybinds_error = None;
+                self.last_error = None;
+                let (title, subtitle) = if unchanged {
+                    (
+                        "Controles ya actualizados".to_string(),
+                        "Tus teclas en options.txt ya coincidían con los controles seleccionados."
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "Controles recomendados aplicados".to_string(),
+                        format!(
+                            "Se actualizaron {applied} tecla(s) recomendada(s) en options.txt. El resto de tus controles se conservó intacto."
+                        ),
+                    )
+                };
+                self.keybinds_notice = Some((title, subtitle));
+            }
+            WorkerEvent::KeybindsError(message) => {
+                self.is_busy = false;
+                self.previewing_keybind_conflicts = false;
+                self.keybinds_notice = None;
+                self.keybinds_error = Some(message.clone());
+                self.push_log(format!("[CONTROLES] {message}"));
             }
             WorkerEvent::Done {
                 downloaded,
@@ -510,6 +571,7 @@ impl ShulkerSyncApp {
                 self.is_busy = false;
                 self.is_synced = false;
                 self.sync_completed_notice = None;
+                self.keybinds_notice = None;
                 self.last_error = Some(message.clone());
                 self.status_text = "Se produjo un error durante la operación".to_string();
                 self.push_log(format!("[ERROR] {message}"));
@@ -551,6 +613,10 @@ impl ShulkerSyncApp {
         self.target_dir_input = path.display().to_string();
         self.target_dir = Some(path);
         self.warnings.clear();
+        self.confirm_apply_keybinds = None;
+        self.previewing_keybind_conflicts = false;
+        self.keybinds_notice = None;
+        self.keybinds_error = None;
         self.sync_completed_notice = None;
         self.persist_preferences();
         if self.has_manifest_url {
@@ -564,6 +630,10 @@ impl ShulkerSyncApp {
         self.target_dir_input = candidate.path.display().to_string();
         self.target_dir = Some(candidate.path.clone());
         self.warnings.clear();
+        self.confirm_apply_keybinds = None;
+        self.previewing_keybind_conflicts = false;
+        self.keybinds_notice = None;
+        self.keybinds_error = None;
         self.sync_completed_notice = None;
         self.persist_preferences();
         if self.has_manifest_url {
@@ -586,8 +656,15 @@ impl ShulkerSyncApp {
         });
     }
 
+    #[must_use]
+    pub fn has_blocking_pending_keybinds(&self) -> bool {
+        self.pack_summary
+            .as_ref()
+            .is_some_and(|s| s.has_existing_install && !s.pending_keybinds.is_empty())
+    }
+
     pub fn trigger_sync(&mut self, repair: bool) {
-        if self.is_busy {
+        if self.is_busy || self.has_blocking_pending_keybinds() {
             return;
         }
         let Some(path) = self.target_dir.clone() else {
@@ -615,12 +692,17 @@ impl ShulkerSyncApp {
         let keybinds_action = self.pack_summary.as_ref().map_or(KeybindsAction::Skip, |s| {
             if s.pending_keybinds.is_empty() {
                 KeybindsAction::Skip
-            } else if self.apply_recommended_keybinds {
-                KeybindsAction::ApplyPending
             } else if !s.has_existing_install {
-                // En primera instalación, si el usuario desmarca explícitamente los controles,
-                // se registran como omitidos en `.shulkersync.lock.json` para no insistir luego.
-                KeybindsAction::DismissPending
+                let selected = self.selected_keybind_keys(&s.pending_keybinds);
+                if selected.is_empty() {
+                    // En primera instalación, si el usuario desmarca todos los controles,
+                    // se registran como omitidos en `.shulkersync.lock.json` para no insistir luego.
+                    KeybindsAction::DismissPending
+                } else {
+                    KeybindsAction::ApplyPending {
+                        selected_keys: Some(selected),
+                    }
+                }
             } else {
                 KeybindsAction::Skip
             }
@@ -636,6 +718,13 @@ impl ShulkerSyncApp {
         });
     }
 
+    fn selected_keybind_keys(&self, list: &[RecommendedKeybind]) -> Vec<String> {
+        list.iter()
+            .filter(|kb| !self.excluded_keybinds.contains(&kb.key))
+            .map(|kb| kb.key.clone())
+            .collect()
+    }
+
     pub fn trigger_apply_pending_keybinds(&mut self) {
         if self.is_busy {
             return;
@@ -643,12 +732,80 @@ impl ShulkerSyncApp {
         let Some(path) = self.target_dir.clone() else {
             return;
         };
+        let selected_keys = self
+            .pack_summary
+            .as_ref()
+            .map(|s| self.selected_keybind_keys(&s.pending_keybinds))
+            .unwrap_or_default();
+        if selected_keys.is_empty() {
+            return;
+        }
         self.is_busy = true;
         self.last_error = None;
+        self.keybinds_notice = None;
+        self.keybinds_error = None;
+        self.sync_completed_notice = None;
         self.status_text = "Aplicando controles recomendados nuevos...".to_string();
         let _ = self.cmd_tx.send(UiCommand::ApplyPendingKeybindsOnly {
             path,
             mode: self.effective_mode(),
+            selected_keys,
+        });
+    }
+
+    pub fn request_keybind_conflicts_preview(&mut self) {
+        if self.is_busy || self.previewing_keybind_conflicts {
+            return;
+        }
+        let Some(path) = self.target_dir.clone() else {
+            return;
+        };
+        let selected_keys = self
+            .pack_summary
+            .as_ref()
+            .map(|s| self.selected_keybind_keys(&s.recommended_keybinds))
+            .unwrap_or_default();
+        if selected_keys.is_empty() {
+            return;
+        }
+        self.previewing_keybind_conflicts = true;
+        self.confirm_apply_keybinds = None;
+        self.keybinds_notice = None;
+        self.keybinds_error = None;
+        let _ = self.cmd_tx.send(UiCommand::PreviewKeybindConflicts {
+            path,
+            mode: self.effective_mode(),
+            selected_keys,
+        });
+    }
+
+    pub fn trigger_apply_all_recommended_keybinds(&mut self) {
+        if self.is_busy {
+            return;
+        }
+        let Some(path) = self.target_dir.clone() else {
+            return;
+        };
+        let selected_keys = self
+            .pack_summary
+            .as_ref()
+            .map(|s| self.selected_keybind_keys(&s.recommended_keybinds))
+            .unwrap_or_default();
+        if selected_keys.is_empty() {
+            return;
+        }
+        self.is_busy = true;
+        self.confirm_apply_keybinds = None;
+        self.previewing_keybind_conflicts = false;
+        self.keybinds_notice = None;
+        self.keybinds_error = None;
+        self.last_error = None;
+        self.sync_completed_notice = None;
+        self.status_text = "Aplicando controles recomendados...".to_string();
+        let _ = self.cmd_tx.send(UiCommand::ApplyAllRecommendedKeybinds {
+            path,
+            mode: self.effective_mode(),
+            selected_keys,
         });
     }
 
@@ -725,31 +882,30 @@ impl ShulkerSyncApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 12.0;
+                centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
+                    ui.spacing_mut().item_spacing.y = 12.0;
 
-                // 1. Conditional self-update banner
-                self.render_update_banner(ui);
+                    // 1. Conditional self-update banner
+                    self.render_update_banner(ui);
 
-                // 2. Header: Shulker emblem + server identity + version pill + microcopy
-                self.render_header(ui);
+                    // 2. Header: Shulker emblem + server identity + version pill + microcopy
+                    self.render_header(ui);
 
-                // 3. Target directory & launcher mode card
-                self.render_target_card(ui);
+                    // 2b. Inline status/feedback notices, warnings & errors (siempre visibles arriba)
+                    self.render_alerts(ui);
 
-                // 3b. Optional launcher RAM allocation card (auto-detected via sysinfo + user sliders)
-                self.render_ram_card(ui);
+                    // 3. Target directory & launcher mode card
+                    self.render_target_card(ui);
 
-                // 4. Optional recommended client categories card (conditional on manifest)
-                self.render_recommended_card(ui);
+                    // 3b. Optional launcher RAM allocation card (auto-detected via sysinfo + user sliders)
+                    self.render_ram_card(ui);
 
-                // 4b. Incremental keybinds notice for existing installs when new mod keybinds arrive
-                self.render_pending_keybinds_banner(ui);
+                    // 4. Optional recommended client categories card (conditional on manifest)
+                    self.render_recommended_card(ui);
 
-                // Inline warnings / error banners
-                self.render_alerts(ui);
-
-                // 5. Action zone: primary/repair buttons, progress bar, collapsible logs + URL override
-                self.render_action_zone(ui);
+                    // 4b. Incremental keybinds notice for existing installs when new mod keybinds arrive
+                    self.render_pending_keybinds_banner(ui);
+                });
             });
     }
 
@@ -780,7 +936,7 @@ impl ShulkerSyncApp {
             "Actualizar ShulkerSync"
         };
 
-        banner_frame(accent).show(ui, |ui| {
+        show_banner(ui, accent, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(heading).strong().color(END_PEARL));
@@ -1257,24 +1413,37 @@ impl ShulkerSyncApp {
             optional_groups,
             all_optional_files,
             show_initial_keybinds,
+            show_existing_keybinds,
             pending_keybinds,
+            all_recommended_keybinds,
+            recommended_keybind_conflicts,
         )) = self.pack_summary.as_ref().and_then(|s| {
             let show_initial_kb = !s.has_existing_install && !s.pending_keybinds.is_empty();
-            (!s.available_optional_categories.is_empty() || show_initial_kb).then(|| {
-                (
-                    s.available_optional_categories.clone(),
-                    s.optional_groups.clone(),
-                    s.optional_files.clone(),
-                    show_initial_kb,
-                    s.pending_keybinds.clone(),
-                )
-            })
+            let show_existing_kb = s.has_existing_install
+                && s.pending_keybinds.is_empty()
+                && !s.recommended_keybinds.is_empty();
+            (!s.available_optional_categories.is_empty() || show_initial_kb || show_existing_kb)
+                .then(|| {
+                    (
+                        s.available_optional_categories.clone(),
+                        s.optional_groups.clone(),
+                        s.optional_files.clone(),
+                        show_initial_kb,
+                        show_existing_kb,
+                        s.pending_keybinds.clone(),
+                        s.recommended_keybinds.clone(),
+                        s.recommended_keybind_conflicts.clone(),
+                    )
+                })
         })
         else {
             return;
         };
 
         let mut changed = false;
+        let mut preview_conflicts_now = false;
+        let mut apply_all_keybinds_now = false;
+        let mut cancel_confirm_keybinds = false;
 
         card_frame().show(ui, |ui| {
             ui.label(
@@ -1568,14 +1737,34 @@ impl ShulkerSyncApp {
                 if !available.is_empty() {
                     ui.add_space(4.0);
                 }
-                let kb_count = pending_keybinds.len();
+                let total_kb = pending_keybinds.len();
+                let selected_kb = pending_keybinds
+                    .iter()
+                    .filter(|kb| !self.excluded_keybinds.contains(&kb.key))
+                    .count();
+                let is_all_kb = total_kb > 0 && selected_kb == total_kb;
+                let is_partial_kb = selected_kb > 0 && selected_kb < total_kb;
                 let mut toggle_kb_expand = false;
 
                 ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        !self.is_busy,
-                        egui::Checkbox::without_text(&mut self.apply_recommended_keybinds),
-                    );
+                    let mut master_checked = is_all_kb;
+                    if ui
+                        .add_enabled(
+                            !self.is_busy,
+                            egui::Checkbox::without_text(&mut master_checked)
+                                .indeterminate(is_partial_kb),
+                        )
+                        .clicked()
+                    {
+                        let target_on = !is_all_kb;
+                        for kb in &pending_keybinds {
+                            if target_on {
+                                self.excluded_keybinds.remove(&kb.key);
+                            } else {
+                                self.excluded_keybinds.insert(kb.key.clone());
+                            }
+                        }
+                    }
 
                     let chevron_color = if self.expanded_keybinds {
                         SHULKER_VIOLET_HOVER
@@ -1589,7 +1778,7 @@ impl ShulkerSyncApp {
                     if ui
                         .add(
                             Button::new(
-                                RichText::new("Controles sin conflictos")
+                                RichText::new("Controles recomendados")
                                     .strong()
                                     .color(END_PEARL),
                             )
@@ -1600,12 +1789,14 @@ impl ShulkerSyncApp {
                         toggle_kb_expand = true;
                     }
 
-                    let badge_color = if self.apply_recommended_keybinds {
+                    let badge_color = if is_all_kb {
                         ENDER_EMERALD
+                    } else if is_partial_kb {
+                        SHULKER_VIOLET_HOVER
                     } else {
                         PURPUR_MIST
                     };
-                    pill_badge(ui, &format!("{kb_count} teclas"), badge_color);
+                    pill_badge(ui, &format!("{selected_kb}/{total_kb} teclas"), badge_color);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let toggle_label = if self.expanded_keybinds {
@@ -1638,12 +1829,287 @@ impl ShulkerSyncApp {
                 });
 
                 if self.expanded_keybinds {
-                    render_keybinds_preview_list(ui, "initial_keybinds_list", &pending_keybinds);
+                    render_keybinds_preview_list(
+                        ui,
+                        "initial_keybinds_list",
+                        &pending_keybinds,
+                        &[],
+                        &mut self.excluded_keybinds,
+                        !self.is_busy,
+                    );
+                }
+            } else if show_existing_keybinds {
+                if !available.is_empty() {
+                    ui.add_space(4.0);
+                }
+                let total_kb = all_recommended_keybinds.len();
+                let selected_kb = all_recommended_keybinds
+                    .iter()
+                    .filter(|kb| !self.excluded_keybinds.contains(&kb.key))
+                    .count();
+                let is_all_kb = total_kb > 0 && selected_kb == total_kb;
+                let is_partial_kb = selected_kb > 0 && selected_kb < total_kb;
+                let active_conflicts: Vec<KeybindConflict> = recommended_keybind_conflicts
+                    .iter()
+                    .filter(|c| !self.excluded_keybinds.contains(&c.key))
+                    .cloned()
+                    .collect();
+                let conflict_count = active_conflicts.len();
+                let mut toggle_kb_expand = false;
+
+                ui.horizontal(|ui| {
+                    let mut master_checked = is_all_kb;
+                    if ui
+                        .add_enabled(
+                            !self.is_busy,
+                            egui::Checkbox::without_text(&mut master_checked)
+                                .indeterminate(is_partial_kb),
+                        )
+                        .clicked()
+                    {
+                        let target_on = !is_all_kb;
+                        for kb in &all_recommended_keybinds {
+                            if target_on {
+                                self.excluded_keybinds.remove(&kb.key);
+                            } else {
+                                self.excluded_keybinds.insert(kb.key.clone());
+                            }
+                        }
+                        self.confirm_apply_keybinds = None;
+                    }
+
+                    let chevron_color = if self.expanded_keybinds {
+                        SHULKER_VIOLET_HOVER
+                    } else {
+                        PURPUR_MIST
+                    };
+                    if draw_chevron(ui, self.expanded_keybinds, chevron_color).clicked() {
+                        toggle_kb_expand = true;
+                    }
+
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Controles recomendados")
+                                    .strong()
+                                    .color(END_PEARL),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        toggle_kb_expand = true;
+                    }
+
+                    let count_badge = if is_all_kb {
+                        format!("{total_kb} teclas")
+                    } else {
+                        format!("{selected_kb}/{total_kb} teclas")
+                    };
+                    let count_color = if is_all_kb {
+                        SHULKER_VIOLET
+                    } else if is_partial_kb {
+                        SHULKER_VIOLET_HOVER
+                    } else {
+                        PURPUR_MIST
+                    };
+                    pill_badge(ui, &count_badge, count_color);
+                    if conflict_count > 0 {
+                        let badge = if conflict_count == 1 {
+                            "1 choque con tus teclas".to_string()
+                        } else {
+                            format!("{conflict_count} choques con tus teclas")
+                        };
+                        pill_badge(ui, &badge, CHORUS_AMBER);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let apply_btn_label = if self.previewing_keybind_conflicts {
+                            "Revisando...".to_string()
+                        } else if is_partial_kb {
+                            format!("Aplicar seleccionadas ({selected_kb})")
+                        } else {
+                            "Aplicar recomendadas".to_string()
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.is_busy
+                                    && !self.previewing_keybind_conflicts
+                                    && selected_kb > 0,
+                                Button::new(
+                                    RichText::new(apply_btn_label)
+                                        .small()
+                                        .color(END_PEARL),
+                                )
+                                .fill(PURPUR_ELEVATED)
+                                .stroke(Stroke::new(1.0, SHULKER_VIOLET))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_text(
+                                "Revisa qué teclas cambiarían en tu options.txt y pide confirmación antes de sobrescribir",
+                            )
+                            .clicked()
+                        {
+                            preview_conflicts_now = true;
+                        }
+
+                        let toggle_label = if self.expanded_keybinds {
+                            "Ocultar"
+                        } else {
+                            "Ver teclas"
+                        };
+                        if ui
+                            .small_button(RichText::new(toggle_label).color(PURPUR_MIST))
+                            .clicked()
+                        {
+                            toggle_kb_expand = true;
+                        }
+                    });
+                });
+
+                if toggle_kb_expand {
+                    self.expanded_keybinds = !self.expanded_keybinds;
+                }
+
+                if let Some((title, subtitle)) = self.keybinds_notice.clone() {
+                    let mut dismiss_kb_notice = false;
+                    ui.add_space(6.0);
+                    show_banner(ui, ENDER_EMERALD, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui
+                                .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                                .clicked()
+                            {
+                                dismiss_kb_notice = true;
+                            }
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.label(RichText::new(title).strong().color(ENDER_EMERALD));
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(subtitle).small().color(END_PEARL));
+                            });
+                        });
+                    });
+                    if dismiss_kb_notice {
+                        self.keybinds_notice = None;
+                    }
+                }
+
+                if let Some(kb_err) = self.keybinds_error.clone() {
+                    let mut dismiss_kb_err = false;
+                    ui.add_space(6.0);
+                    show_banner(ui, DRAGON_ROSE, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui
+                                .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                                .clicked()
+                            {
+                                dismiss_kb_err = true;
+                            }
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.label(RichText::new(kb_err).small().color(DRAGON_ROSE));
+                            });
+                        });
+                    });
+                    if dismiss_kb_err {
+                        self.keybinds_error = None;
+                    }
+                }
+
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(
+                        RichText::new(
+                            "Elegí todas o solo algunas teclas recomendadas; solo se actualizan las marcadas en options.txt.",
+                        )
+                        .small()
+                        .color(PURPUR_MIST),
+                    );
+                });
+
+                if let Some(conflicts) = self.confirm_apply_keybinds.clone() {
+                    ui.add_space(6.0);
+                    show_banner(ui, CHORUS_AMBER, |ui| {
+                        if conflicts.is_empty() {
+                            ui.label(
+                                RichText::new("Confirmar aplicación de controles recomendados")
+                                    .strong()
+                                    .color(END_PEARL),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "No se detectaron choques con tus teclas actuales. Se aplicarán las teclas seleccionadas en options.txt (tus demás teclas y ajustes del juego no se tocan, y se guarda una copia en options.txt.bak).",
+                                )
+                                .small()
+                                .color(PURPUR_MIST),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Aviso: esta acción va a sobrescribir tus teclas cambiando las que tenías con sus funciones:",
+                                )
+                                .strong()
+                                .color(CHORUS_AMBER),
+                            );
+                            ui.add_space(4.0);
+                            render_keybind_conflicts_list(
+                                ui,
+                                "keybind_conflicts_confirm_scroll",
+                                &conflicts,
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "(Tus demás teclas y ajustes del juego no se tocan, y se guarda una copia en options.txt.bak).",
+                                )
+                                .small()
+                                .color(PURPUR_MIST),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let confirm_label = if is_partial_kb {
+                                format!("Sí, aplicar {selected_kb} seleccionada(s)")
+                            } else {
+                                "Sí, aplicar recomendadas".to_string()
+                            };
+                            if primary_button(ui, &confirm_label, !self.is_busy && selected_kb > 0)
+                                .clicked()
+                            {
+                                apply_all_keybinds_now = true;
+                            }
+                            if secondary_button(ui, "Cancelar", !self.is_busy).clicked() {
+                                cancel_confirm_keybinds = true;
+                            }
+                        });
+                    });
+                }
+
+                if self.expanded_keybinds {
+                    let selection_changed = render_keybinds_preview_list(
+                        ui,
+                        "existing_keybinds_list",
+                        &all_recommended_keybinds,
+                        &recommended_keybind_conflicts,
+                        &mut self.excluded_keybinds,
+                        !self.is_busy,
+                    );
+                    if selection_changed {
+                        self.confirm_apply_keybinds = None;
+                    }
                 }
             }
         });
 
-        if changed {
+        if cancel_confirm_keybinds {
+            self.confirm_apply_keybinds = None;
+        } else if preview_conflicts_now {
+            self.request_keybind_conflicts_preview();
+        } else if apply_all_keybinds_now {
+            self.trigger_apply_all_recommended_keybinds();
+        } else if changed {
             self.persist_preferences();
             if self.has_manifest_url {
                 self.request_remote_check();
@@ -1652,14 +2118,24 @@ impl ShulkerSyncApp {
     }
 
     fn render_pending_keybinds_banner(&mut self, ui: &mut Ui) {
-        let Some(pending) = self.pack_summary.as_ref().and_then(|s| {
+        let Some((pending, pending_conflicts)) = self.pack_summary.as_ref().and_then(|s| {
             (s.has_existing_install && !s.pending_keybinds.is_empty())
-                .then(|| s.pending_keybinds.clone())
+                .then(|| (s.pending_keybinds.clone(), s.pending_keybind_conflicts.clone()))
         }) else {
             return;
         };
 
         let count = pending.len();
+        let selected_count = pending
+            .iter()
+            .filter(|kb| !self.excluded_keybinds.contains(&kb.key))
+            .count();
+        let active_conflicts: Vec<KeybindConflict> = pending_conflicts
+            .iter()
+            .filter(|c| !self.excluded_keybinds.contains(&c.key))
+            .cloned()
+            .collect();
+
         let heading = if count == 1 {
             "Nuevo control recomendado disponible (1 tecla)".to_string()
         } else {
@@ -1669,14 +2145,14 @@ impl ShulkerSyncApp {
         let mut apply_now = false;
         let mut dismiss_now = false;
 
-        banner_frame(CHORUS_AMBER).show(ui, |ui| {
+        show_banner(ui, CHORUS_AMBER, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&heading).strong().color(END_PEARL));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let toggle_label = if self.expanded_keybinds {
                         "Ocultar teclas"
                     } else {
-                        "Ver teclas"
+                        "Ver / elegir teclas"
                     };
                     if ui
                         .small_button(RichText::new(toggle_label).color(CHORUS_AMBER))
@@ -1690,26 +2166,86 @@ impl ShulkerSyncApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "El servidor agregó teclas recomendadas para nuevos mods. Es opcional: \
-                     si aceptás, solo se actualizarán estas teclas puntuales y el resto de tus controles se conservará intacto.",
+                    "El servidor agregó teclas recomendadas para evitar conflictos. Elegí cuáles aplicar antes de actualizar \
+                     (desplegá 'Ver / elegir teclas' para seleccionar solo algunas) o mantené las tuyas — igual podrás aplicarlas cuando quieras desde Controles recomendados.",
                 )
                 .small()
                 .color(PURPUR_MIST),
             );
 
+            if !active_conflicts.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Aviso: si aplicás las teclas seleccionadas, se sobrescribirán configuraciones que ya tenías:",
+                    )
+                    .small()
+                    .strong()
+                    .color(CHORUS_AMBER),
+                );
+                ui.add_space(3.0);
+                render_keybind_conflicts_list(
+                    ui,
+                    "pending_keybind_conflicts_scroll",
+                    &active_conflicts,
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(
+                        "(Tus demás teclas y ajustes del juego no se tocan, y se guarda una copia en options.txt.bak).",
+                    )
+                    .small()
+                    .color(PURPUR_MIST),
+                );
+            }
+
             if self.expanded_keybinds {
                 ui.add_space(6.0);
-                render_keybinds_preview_list(ui, "incremental_keybinds_list", &pending);
+                render_keybinds_preview_list(
+                    ui,
+                    "incremental_keybinds_list",
+                    &pending,
+                    &pending_conflicts,
+                    &mut self.excluded_keybinds,
+                    !self.is_busy,
+                );
+            }
+
+            if let Some(kb_err) = self.keybinds_error.clone() {
+                let mut dismiss_kb_err = false;
+                ui.add_space(6.0);
+                show_banner(ui, DRAGON_ROSE, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui
+                            .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                            .clicked()
+                        {
+                            dismiss_kb_err = true;
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.label(RichText::new(kb_err).small().color(DRAGON_ROSE));
+                        });
+                    });
+                });
+                if dismiss_kb_err {
+                    self.keybinds_error = None;
+                }
             }
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                let apply_label = if count == 1 {
-                    "Aplicar esta tecla"
+                let apply_label = if selected_count == count {
+                    if count == 1 {
+                        "Aplicar esta tecla".to_string()
+                    } else {
+                        "Aplicar solo estas teclas".to_string()
+                    }
+                } else if selected_count == 1 {
+                    "Aplicar 1 tecla seleccionada".to_string()
                 } else {
-                    "Aplicar solo estas teclas"
+                    format!("Aplicar {selected_count} teclas seleccionadas")
                 };
-                if primary_button(ui, apply_label, !self.is_busy).clicked() {
+                if primary_button(ui, &apply_label, !self.is_busy && selected_count > 0).clicked() {
                     apply_now = true;
                 }
                 if secondary_button(ui, "Mantener mis teclas", !self.is_busy).clicked() {
@@ -1728,7 +2264,7 @@ impl ShulkerSyncApp {
     fn render_alerts(&mut self, ui: &mut Ui) {
         if let Some((title, subtitle)) = self.sync_completed_notice.clone() {
             let mut dismiss = false;
-            banner_frame(ENDER_EMERALD).show(ui, |ui| {
+            show_banner(ui, ENDER_EMERALD, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(title).strong().color(ENDER_EMERALD));
@@ -1751,7 +2287,7 @@ impl ShulkerSyncApp {
         }
 
         for warning in &self.warnings {
-            banner_frame(CHORUS_AMBER).show(ui, |ui| {
+            show_banner(ui, CHORUS_AMBER, |ui| {
                 ui.label(
                     RichText::new(format!("Advertencia: {warning}"))
                         .small()
@@ -1761,20 +2297,22 @@ impl ShulkerSyncApp {
         }
 
         if let Some(error) = &self.last_error {
-            banner_frame(DRAGON_ROSE).show(ui, |ui| {
+            show_banner(ui, DRAGON_ROSE, |ui| {
                 ui.label(RichText::new(error).small().color(DRAGON_ROSE));
             });
         }
     }
 
-    fn render_action_zone(&mut self, ui: &mut Ui) {
-        card_frame().show(ui, |ui| {
+    fn render_footer_panel(&mut self, ui: &mut Ui) {
+        centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
             let update_blocks_sync = self
                 .update_available
                 .as_ref()
                 .is_some_and(|u| u.mandatory);
+            let pending_keybinds_blocks_sync = self.has_blocking_pending_keybinds();
             let can_sync = !self.is_busy
                 && !update_blocks_sync
+                && !pending_keybinds_blocks_sync
                 && self.target_dir.is_some()
                 && self.has_manifest_url;
 
@@ -1811,13 +2349,24 @@ impl ShulkerSyncApp {
                 });
             });
 
+            if pending_keybinds_blocks_sync {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Elegí primero una opción en el aviso de controles recomendados para habilitar Actualizar.",
+                    )
+                    .small()
+                    .color(CHORUS_AMBER),
+                );
+            }
+
             ui.add_space(8.0);
             shulker_progress_bar(ui, self.progress, self.is_busy);
 
             if let Some(diag) = self.diagnostic_result.clone() {
                 ui.add_space(8.0);
                 let mut clear_diag = false;
-                banner_frame(ENDER_EMERALD).show(ui, |ui| {
+                show_banner(ui, ENDER_EMERALD, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("Diagnóstico subido ({}):", diag.source_name))
@@ -1869,7 +2418,7 @@ impl ShulkerSyncApp {
             } else if let Some(diag_err) = self.diagnostic_error.clone() {
                 ui.add_space(8.0);
                 let mut clear_err = false;
-                banner_frame(CHORUS_AMBER).show(ui, |ui| {
+                show_banner(ui, CHORUS_AMBER, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("Diagnóstico: {diag_err}"))
@@ -1891,7 +2440,7 @@ impl ShulkerSyncApp {
                 }
             }
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             let toggle_text = if self.show_technical_section {
                 "Ocultar logs técnicos"
@@ -1943,13 +2492,7 @@ impl ShulkerSyncApp {
                     self.trigger_diagnostics();
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION")))
-                            .small()
-                            .color(PURPUR_MIST),
-                    );
-                });
+                draw_creator_signature(ui, APP_NAME, env!("CARGO_PKG_VERSION"));
             });
 
             if self.show_technical_section {
@@ -2008,6 +2551,13 @@ impl eframe::App for ShulkerSyncApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        Panel::bottom("shulker_sticky_footer")
+            .frame(sticky_footer_frame())
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                self.render_footer_panel(ui);
+            });
+
         let panel_frame = Frame::new()
             .fill(END_VOID)
             .inner_margin(Margin::same(16));
@@ -2016,13 +2566,99 @@ impl eframe::App for ShulkerSyncApp {
             .frame(panel_frame)
             .show(ui, |ui| {
                 draw_end_particles_background(ui, ui.max_rect());
-                ui.set_min_size(Vec2::new(480.0, 420.0));
+                ui.set_min_size(Vec2::new(480.0, 240.0));
                 self.render_contents(ui);
             });
     }
 }
 
-fn render_keybinds_preview_list(ui: &mut Ui, id_salt: &str, keybinds: &[RecommendedKeybind]) {
+/// Centra horizontalmente el contenido hasta `max_width` sin afectar ventanas angostas.
+fn centered_column(ui: &mut Ui, max_width: f32, add_contents: impl FnOnce(&mut Ui)) {
+    let avail = ui.available_width();
+    let target_w = avail.min(max_width).max(320.0).min(avail);
+    let side_pad = ((avail - target_w) * 0.5).max(0.0);
+    let orig_spacing_x = ui.spacing().item_spacing.x;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(target_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(target_w);
+                add_contents(ui);
+            },
+        );
+    });
+}
+
+fn render_keybind_conflicts_list(ui: &mut Ui, id_salt: &str, conflicts: &[KeybindConflict]) {
+    let draw_rows = |ui: &mut Ui| {
+        for conflict in conflicts {
+            let group_suffix = if conflict.action_group.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", conflict.action_group)
+            };
+            if let Some(old_key) = &conflict.current_key {
+                ui.label(
+                    RichText::new(format!(
+                        "• {}{group_suffix}: tenías {} -> pasará a {}",
+                        conflict.action_label, old_key, conflict.new_key
+                    ))
+                    .small()
+                    .color(END_PEARL),
+                );
+            }
+            if !conflict.colliding_actions.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "• Tecla {} ({}{group_suffix}) choca con tu función actual: {}",
+                        conflict.new_key,
+                        conflict.action_label,
+                        conflict.colliding_actions.join(", ")
+                    ))
+                    .small()
+                    .color(CHORUS_AMBER),
+                );
+            }
+        }
+    };
+
+    if conflicts.len() <= 4 {
+        draw_rows(ui);
+    } else {
+        ScrollArea::vertical()
+            .id_salt(id_salt)
+            .min_scrolled_height(160.0)
+            .max_height(200.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                draw_rows(ui);
+            });
+    }
+}
+
+fn render_keybinds_preview_list(
+    ui: &mut Ui,
+    id_salt: &str,
+    keybinds: &[RecommendedKeybind],
+    conflicts: &[KeybindConflict],
+    excluded: &mut HashSet<String>,
+    enabled: bool,
+) -> bool {
+    let mut selection_changed = false;
+    let total_count = keybinds.len();
+    let selected_count = keybinds
+        .iter()
+        .filter(|kb| !excluded.contains(&kb.key))
+        .count();
+    let is_all = total_count > 0 && selected_count == total_count;
+
     ui.indent(id_salt, |ui| {
         Frame::new()
             .fill(END_VOID)
@@ -2031,29 +2667,152 @@ fn render_keybinds_preview_list(ui: &mut Ui, id_salt: &str, keybinds: &[Recommen
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                for (idx, kb) in keybinds.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(3.0);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(kb.display_label()).small().color(END_PEARL));
-                        if !kb.group.trim().is_empty() {
-                            ui.label(
-                                RichText::new(format!("({})", kb.group))
-                                    .small()
-                                    .color(PURPUR_MIST),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            pill_badge(ui, &kb.display_key_name(), SHULKER_VIOLET_HOVER);
-                            if let Some(ctx_label) = kb.display_context_label() {
-                                pill_badge(ui, &ctx_label, PURPUR_MIST);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{selected_count} de {total_count} seleccionadas"))
+                            .small()
+                            .color(PURPUR_MIST),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                enabled && selected_count > 0,
+                                Button::new(RichText::new("Ninguno").small().color(PURPUR_MIST))
+                                    .fill(PURPUR_ELEVATED)
+                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                    .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            for kb in keybinds {
+                                excluded.insert(kb.key.clone());
                             }
-                        });
+                            selection_changed = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                enabled && !is_all,
+                                Button::new(RichText::new("Todos").small().color(END_PEARL))
+                                    .fill(PURPUR_ELEVATED)
+                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                    .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            for kb in keybinds {
+                                excluded.remove(&kb.key);
+                            }
+                            selection_changed = true;
+                        }
                     });
+                });
+
+                ui.add_space(6.0);
+
+                let mut render_rows = |ui: &mut Ui| {
+                    for (idx, kb) in keybinds.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(4.0);
+                        }
+                        let mut checked = !excluded.contains(&kb.key);
+                        let conflict = conflicts.iter().find(|c| c.key == kb.key);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(enabled, egui::Checkbox::without_text(&mut checked))
+                                .changed()
+                            {
+                                if checked {
+                                    excluded.remove(&kb.key);
+                                } else {
+                                    excluded.insert(kb.key.clone());
+                                }
+                                selection_changed = true;
+                            }
+
+                            let label_color = if !checked {
+                                PURPUR_MIST
+                            } else if conflict.is_some() {
+                                CHORUS_AMBER
+                            } else {
+                                END_PEARL
+                            };
+                            ui.label(
+                                RichText::new(kb.display_label()).small().color(label_color),
+                            );
+                            if !kb.group.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(format!("({})", kb.group))
+                                        .small()
+                                        .color(PURPUR_MIST),
+                                );
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if let Some(c) = conflict.filter(|_| checked) {
+                                        let badge_text = match &c.current_key {
+                                            Some(old) => format!("{old} -> {}", c.new_key),
+                                            None => c.new_key.clone(),
+                                        };
+                                        pill_badge(ui, &badge_text, CHORUS_AMBER);
+                                    } else {
+                                        let pill_color = if checked {
+                                            SHULKER_VIOLET_HOVER
+                                        } else {
+                                            PURPUR_MIST
+                                        };
+                                        pill_badge(ui, &kb.display_key_name(), pill_color);
+                                    }
+                                    if let Some(ctx_label) = kb.display_context_label() {
+                                        pill_badge(ui, &ctx_label, PURPUR_MIST);
+                                    }
+                                },
+                            );
+                        });
+
+                        if let Some(c) = conflict.filter(|_| checked) {
+                            let mut parts = Vec::new();
+                            if let Some(old) = &c.current_key {
+                                parts.push(format!("En tu options.txt tenías {old}"));
+                            }
+                            if !c.colliding_actions.is_empty() {
+                                parts.push(format!(
+                                    "tecla {} choca con tu función actual: {}",
+                                    c.new_key,
+                                    c.colliding_actions.join(", ")
+                                ));
+                            }
+                            if !parts.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(28.0);
+                                    ui.label(
+                                        RichText::new(format!("• {}", parts.join(" · ")))
+                                            .small()
+                                            .color(CHORUS_AMBER),
+                                    );
+                                });
+                            }
+                        }
+                    }
+                };
+
+                if keybinds.len() <= 6 {
+                    render_rows(ui);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt(format!("{id_salt}_scroll"))
+                        .min_scrolled_height(280.0)
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            render_rows(ui);
+                        });
                 }
             });
     });
+
+    selection_changed
 }
 
 #[must_use]
@@ -2177,8 +2936,10 @@ mod tests {
                     groups: vec![],
                 },
             ],
-            recommended_keybinds_total: 0,
+            recommended_keybinds: vec![],
+            recommended_keybind_conflicts: vec![],
             pending_keybinds: vec![],
+            pending_keybind_conflicts: vec![],
             pending_changes: Some(3),
             has_existing_install: false,
         }))?;
@@ -2319,6 +3080,7 @@ mod tests {
             detected,
         );
         app.show_technical_section = true;
+        app.expanded_keybinds = true;
         app.expanded_categories.insert(FileCategory::ClientMod);
         app.expanded_categories.insert(FileCategory::ClientVisuals);
 
@@ -2382,13 +3144,35 @@ mod tests {
                     groups: vec![],
                 },
             ],
-            recommended_keybinds_total: 1,
+            recommended_keybinds: vec![RecommendedKeybind {
+                key: "key_gui.xaero_new_waypoint".to_string(),
+                value: "key.keyboard.i".to_string(),
+                label: "Nuevo Waypoint".to_string(),
+                group: "Xaero's Minimap".to_string(),
+                context: "world".to_string(),
+            }],
+            recommended_keybind_conflicts: vec![KeybindConflict {
+                key: "key_gui.xaero_new_waypoint".to_string(),
+                action_label: "Nuevo Waypoint".to_string(),
+                action_group: "Xaero's Minimap".to_string(),
+                current_key: Some("B".to_string()),
+                new_key: "I".to_string(),
+                colliding_actions: vec!["Inventario".to_string()],
+            }],
             pending_keybinds: vec![RecommendedKeybind {
                 key: "key_gui.xaero_new_waypoint".to_string(),
                 value: "key.keyboard.i".to_string(),
                 label: "Nuevo Waypoint".to_string(),
                 group: "Xaero's Minimap".to_string(),
                 context: "world".to_string(),
+            }],
+            pending_keybind_conflicts: vec![KeybindConflict {
+                key: "key_gui.xaero_new_waypoint".to_string(),
+                action_label: "Nuevo Waypoint".to_string(),
+                action_group: "Xaero's Minimap".to_string(),
+                current_key: Some("B".to_string()),
+                new_key: "I".to_string(),
+                colliding_actions: vec!["Inventario".to_string()],
             }],
             pending_changes: Some(2),
             has_existing_install: true,
@@ -2412,12 +3196,166 @@ mod tests {
         theme::apply_theme(&ctx);
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            Panel::bottom("test_sticky_footer")
+                .frame(sticky_footer_frame())
+                .show(ui, |ui| {
+                    app.render_footer_panel(ui);
+                });
             CentralPanel::default().show(ui, |ui| {
                 app.render_contents(ui);
             });
         });
         assert!(!output.shapes.is_empty());
         output.textures_delta.clear();
+
+        // Con pending_keybinds en instalación existente, trigger_sync queda bloqueado hasta decidir
+        assert!(app.has_blocking_pending_keybinds());
+
+        // Cuando el usuario decide (pending_keybinds vacío), se desbloquea Actualizar y aparece la opción permanente
+        if let Some(summary) = &mut app.pack_summary {
+            summary.pending_keybinds.clear();
+        }
+        assert!(!app.has_blocking_pending_keybinds());
+
+        // Simula vista previa de conflictos al tocar "Aplicar recomendadas"
+        event_tx.send(WorkerEvent::KeybindConflictsPreview(vec![KeybindConflict {
+            key: "key_gui.xaero_new_waypoint".to_string(),
+            action_label: "Nuevo Waypoint".to_string(),
+            action_group: "Xaero's Minimap".to_string(),
+            current_key: Some("B".to_string()),
+            new_key: "I".to_string(),
+            colliding_actions: vec!["Inventario".to_string()],
+        }]))?;
+        app.drain_events();
+        assert!(app.confirm_apply_keybinds.is_some());
+
+        let mut output_after = ctx.run_ui(egui::RawInput::default(), |ui| {
+            Panel::bottom("test_sticky_footer_after")
+                .frame(sticky_footer_frame())
+                .show(ui, |ui| {
+                    app.render_footer_panel(ui);
+                });
+            CentralPanel::default().show(ui, |ui| {
+                app.render_contents(ui);
+            });
+        });
+        assert!(!output_after.shapes.is_empty());
+        output_after.textures_delta.clear();
+
+        Ok(())
+    }
+
+    #[test]
+    fn partial_keybind_selection_dispatches_only_selected_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = test_runtime()?;
+        let dir = tempdir()?;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let prefs = UserPreferences {
+            manifest_url_override: Some("https://example.com/manifest.json".to_string()),
+            last_target_dir: Some(dir.path().to_path_buf()),
+            ..UserPreferences::default()
+        };
+
+        let mut app = ShulkerSyncApp::new_with_detected_launchers(
+            cmd_tx,
+            event_rx,
+            rt.handle().clone(),
+            None,
+            prefs,
+            Vec::new(),
+        );
+        let _ = cmd_rx.try_recv()?; // startup CheckRemote
+
+        let kb_a = RecommendedKeybind {
+            key: "key_gui.xaero_enlarge_map".to_string(),
+            value: "key.keyboard.z".to_string(),
+            label: "Agrandar minimapa".to_string(),
+            group: "Xaero's Minimap".to_string(),
+            context: "world".to_string(),
+        };
+        let kb_b = RecommendedKeybind {
+            key: "key_gui.xaero_new_waypoint".to_string(),
+            value: "key.keyboard.i".to_string(),
+            label: "Crear marca (waypoint)".to_string(),
+            group: "Xaero's Minimap".to_string(),
+            context: "world".to_string(),
+        };
+
+        // 1. Cartel amarillo (instalación existente con 2 pendientes): deseleccionamos kb_b
+        event_tx.send(WorkerEvent::PackSummary(PackSummary {
+            server_name: "Test".to_string(),
+            server_slug: "test".to_string(),
+            minecraft_version: "1.21.1".to_string(),
+            modloader: ModloaderSpec::NeoForge("21.1.268".to_string()),
+            required_java: 21,
+            available_optional_categories: vec![],
+            optional_groups: vec![],
+            optional_files: vec![],
+            recommended_keybinds: vec![kb_a.clone(), kb_b.clone()],
+            recommended_keybind_conflicts: vec![],
+            pending_keybinds: vec![kb_a.clone(), kb_b.clone()],
+            pending_keybind_conflicts: vec![],
+            pending_changes: Some(0),
+            has_existing_install: true,
+        }))?;
+        app.drain_events();
+
+        app.excluded_keybinds.insert(kb_b.key.clone());
+        app.trigger_apply_pending_keybinds();
+        match cmd_rx.try_recv()? {
+            UiCommand::ApplyPendingKeybindsOnly { selected_keys, .. } => {
+                assert_eq!(selected_keys, vec![kb_a.key.clone()]);
+            }
+            other => panic!("expected ApplyPendingKeybindsOnly, got {other:?}"),
+        }
+
+        // 2. Controles recomendados (sin pendientes): vista previa y aplicación parcial de kb_a
+        event_tx.send(WorkerEvent::PackSummary(PackSummary {
+            server_name: "Test".to_string(),
+            server_slug: "test".to_string(),
+            minecraft_version: "1.21.1".to_string(),
+            modloader: ModloaderSpec::NeoForge("21.1.268".to_string()),
+            required_java: 21,
+            available_optional_categories: vec![],
+            optional_groups: vec![],
+            optional_files: vec![],
+            recommended_keybinds: vec![kb_a.clone(), kb_b.clone()],
+            recommended_keybind_conflicts: vec![],
+            pending_keybinds: vec![],
+            pending_keybind_conflicts: vec![],
+            pending_changes: Some(0),
+            has_existing_install: true,
+        }))?;
+        app.drain_events();
+
+        app.excluded_keybinds.insert(kb_b.key.clone());
+        app.request_keybind_conflicts_preview();
+        match cmd_rx.try_recv()? {
+            UiCommand::PreviewKeybindConflicts { selected_keys, .. } => {
+                assert_eq!(selected_keys, vec![kb_a.key.clone()]);
+            }
+            other => panic!("expected PreviewKeybindConflicts, got {other:?}"),
+        }
+
+        app.trigger_apply_all_recommended_keybinds();
+        match cmd_rx.try_recv()? {
+            UiCommand::ApplyAllRecommendedKeybinds { selected_keys, .. } => {
+                assert_eq!(selected_keys, vec![kb_a.key.clone()]);
+            }
+            other => panic!("expected ApplyAllRecommendedKeybinds, got {other:?}"),
+        }
+
+        // 3. Feedback de teclas aplicadas queda en `keybinds_notice` (no en `sync_completed_notice`)
+        event_tx.send(WorkerEvent::KeybindsApplied {
+            applied: 1,
+            unchanged: false,
+        })?;
+        app.drain_events();
+        assert!(app.keybinds_notice.is_some());
+        assert!(app.sync_completed_notice.is_none());
 
         Ok(())
     }

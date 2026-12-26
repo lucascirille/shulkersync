@@ -1,6 +1,6 @@
 [package]
 name = "shulkersync"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Universal Minecraft modpack installer and synchronizer"
 
@@ -43,3 +43,7 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
+
+[package.metadata.shulkersync]
+min_required_version = "0.2.2"
+release_notes = "Actualización obligatoria: selección total o parcial de controles recomendados, detección de choques en options.txt y mejoras de interfaz."
