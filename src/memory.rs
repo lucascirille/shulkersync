@@ -18,8 +18,14 @@ pub const MAX_SELECTABLE_RAM_MB: u32 = 16_384;
 /// Margen reservado para el sistema operativo al calcular el tope del slider.
 const OS_HEADROOM_MB: u64 = 2048;
 
-/// Flags G1GC base para el Launcher Oficial (sin `-Xms` ni `-Xmx`, que se inyectan dinámicamente).
+/// Flags G1GC base para Java <= 17 en el Launcher Oficial (sin `-Xms` ni `-Xmx`).
 pub const STANDARD_G1GC_TAIL_ARGS: &str = "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M";
+
+/// Flags Generational ZGC recomendados para Java 21+ (reduce tirones de FPS con Distant Horizons).
+pub const JAVA21_ZGC_TAIL_ARGS: &str = "-XX:+UseZGC -XX:+ZGenerational";
+
+/// Versión mínima de Java a partir de la cual se activa Generational ZGC.
+pub const GENERATIONAL_ZGC_MIN_JAVA: u32 = 21;
 
 /// Asignación de memoria JVM en MiB (`min_mb` = `-Xms`, `max_mb` = `-Xmx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +135,28 @@ pub fn format_gb_label(mb: u32) -> String {
     }
 }
 
+/// Identifica flags de Garbage Collector que deben reemplazarse al activar Generational ZGC
+/// para evitar combinaciones incompatibles que impidan iniciar la JVM.
+#[must_use]
+fn is_conflicting_gc_flag(token: &str) -> bool {
+    matches!(
+        token,
+        "-XX:+UseG1GC"
+            | "-XX:-UseG1GC"
+            | "-XX:+UseSerialGC"
+            | "-XX:+UseParallelGC"
+            | "-XX:+UseConcMarkSweepGC"
+            | "-XX:+UseShenandoahGC"
+            | "-XX:+UseZGC"
+            | "-XX:-UseZGC"
+            | "-XX:+ZGenerational"
+            | "-XX:-ZGenerational"
+            | "-XX:+UnlockExperimentalVMOptions"
+    ) || token.starts_with("-XX:G1")
+        || token.starts_with("-XX:MaxGCPauseMillis=")
+        || token.starts_with("-XX:InitiatingHeapOccupancyPercent=")
+}
+
 /// Actualiza o inserta `-Xms` y `-Xmx` en una cadena `javaArgs` del Launcher Oficial,
 /// preservando cualquier otro flag personalizado del usuario.
 #[must_use]
@@ -149,6 +177,84 @@ pub fn apply_ram_to_java_args(existing: Option<&str>, ram: RamAllocation) -> Str
     } else {
         format!("{min_flag} {max_flag} {}", tail.join(" "))
     }
+}
+
+/// Construye `javaArgs` para el Launcher Oficial considerando la versión requerida de Java:
+/// - Para Java 21+ activa **Generational ZGC** (`-XX:+UseZGC -XX:+ZGenerational`), limpiando
+///   flags G1GC previos/conflictivos y preservando cualquier otro flag personalizado (`-D...`, etc.).
+/// - Para Java < 21 conserva el comportamiento clásico basado en G1GC.
+/// - Cuando `ram` es `None`, preserva los `-Xms`/`-Xmx` existentes (o usa `-Xmx2G` por defecto si no había).
+#[must_use]
+pub fn apply_java_args_for_java(
+    existing: Option<&str>,
+    ram: Option<RamAllocation>,
+    required_java: u32,
+) -> Option<String> {
+    if required_java < GENERATIONAL_ZGC_MIN_JAVA {
+        return ram.map(|r| apply_ram_to_java_args(existing, r));
+    }
+
+    let existing_tokens: Vec<&str> = existing
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect())
+        .unwrap_or_default();
+
+    let mut result: Vec<String> = Vec::new();
+    match ram {
+        Some(r) => {
+            result.push(format!("-Xms{}", format_jvm_arg_size(r.min_mb)));
+            result.push(format!("-Xmx{}", format_jvm_arg_size(r.max_mb)));
+        }
+        None => {
+            let mut has_xmx = false;
+            for &tok in &existing_tokens {
+                if tok.starts_with("-Xms") || tok.starts_with("-Xmx") {
+                    if tok.starts_with("-Xmx") {
+                        has_xmx = true;
+                    }
+                    result.push(tok.to_string());
+                }
+            }
+            if !has_xmx {
+                result.push("-Xmx2G".to_string());
+            }
+        }
+    }
+
+    for &tok in &existing_tokens {
+        if tok.starts_with("-Xms") || tok.starts_with("-Xmx") || is_conflicting_gc_flag(tok) {
+            continue;
+        }
+        result.push(tok.to_string());
+    }
+
+    result.extend(JAVA21_ZGC_TAIL_ARGS.split_whitespace().map(str::to_string));
+    Some(result.join(" "))
+}
+
+/// Construye `JvmArgs` para una instancia de Prism Launcher / MultiMC (sin `-Xms`/`-Xmx`,
+/// ya que Prism gestiona la memoria aparte en `MinMemAlloc`/`MaxMemAlloc`).
+///
+/// Para Java 21+ garantiza `-XX:+UseZGC -XX:+ZGenerational`, limpiando flags GC conflictivos
+/// y preservando cualquier otro argumento personalizado del usuario. Para Java < 21 devuelve `None`.
+#[must_use]
+pub fn apply_prism_jvm_args(existing: Option<&str>, required_java: u32) -> Option<String> {
+    if required_java < GENERATIONAL_ZGC_MIN_JAVA {
+        return None;
+    }
+
+    let mut result: Vec<String> = existing
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter(|tok| !is_conflicting_gc_flag(tok))
+        .map(str::to_string)
+        .collect();
+
+    result.extend(JAVA21_ZGC_TAIL_ARGS.split_whitespace().map(str::to_string));
+    Some(result.join(" "))
 }
 
 const fn snap_to_step(mb: u32) -> u32 {
@@ -215,5 +321,62 @@ mod tests {
         assert_eq!(format_gb_label(5632), "5.5 GB");
         assert_eq!(format_jvm_arg_size(6144), "6G");
         assert_eq!(format_jvm_arg_size(2560), "2560M");
+    }
+
+    #[test]
+    fn optimizes_java21_standard_args_with_generational_zgc_and_strips_g1() {
+        // Perfil nuevo con RAM en Java 21 -> Generational ZGC sin G1GC
+        let fresh = apply_java_args_for_java(None, Some(RamAllocation::new(4096, 6144)), 21);
+        assert_eq!(
+            fresh.as_deref(),
+            Some("-Xms4G -Xmx6G -XX:+UseZGC -XX:+ZGenerational")
+        );
+
+        // Migración desde G1GC previo preservando flags -D personalizados
+        let migrated = apply_java_args_for_java(
+            Some("-Xms2G -Xmx4G -XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:MaxGCPauseMillis=50 -Dfoo=bar"),
+            Some(RamAllocation::new(4096, 8192)),
+            21,
+        );
+        assert_eq!(
+            migrated.as_deref(),
+            Some("-Xms4G -Xmx8G -Dfoo=bar -XX:+UseZGC -XX:+ZGenerational")
+        );
+
+        // Sin gestionar RAM (ram = None), preserva -Xmx del usuario y agrega Generational ZGC
+        let keep_ram = apply_java_args_for_java(Some("-Xmx6G -Dlang=es"), None, 21);
+        assert_eq!(
+            keep_ram.as_deref(),
+            Some("-Xmx6G -Dlang=es -XX:+UseZGC -XX:+ZGenerational")
+        );
+
+        // Java 17 conserva comportamiento G1GC y no toca nada si ram = None
+        assert_eq!(apply_java_args_for_java(Some("-Xmx6G"), None, 17), None);
+        let java17 = apply_java_args_for_java(None, Some(RamAllocation::new(2048, 4096)), 17)
+            .unwrap_or_default();
+        assert!(java17.contains("-XX:+UseG1GC"));
+        assert!(!java17.contains("ZGC"));
+    }
+
+    #[test]
+    fn builds_prism_jvm_args_for_java21_preserving_custom_flags() {
+        assert_eq!(apply_prism_jvm_args(None, 17), None);
+        assert_eq!(
+            apply_prism_jvm_args(None, 21).as_deref(),
+            Some("-XX:+UseZGC -XX:+ZGenerational")
+        );
+        assert_eq!(
+            apply_prism_jvm_args(
+                Some("-XX:+UseG1GC -XX:G1HeapRegionSize=32M -Duser.language=es"),
+                21
+            )
+            .as_deref(),
+            Some("-Duser.language=es -XX:+UseZGC -XX:+ZGenerational")
+        );
+        // Idempotencia si ya tenía ZGC
+        assert_eq!(
+            apply_prism_jvm_args(Some("-XX:+UseZGC -XX:+ZGenerational -Dfoo=1"), 21).as_deref(),
+            Some("-Dfoo=1 -XX:+UseZGC -XX:+ZGenerational")
+        );
     }
 }

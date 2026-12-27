@@ -21,6 +21,9 @@ use shulkersync::config::{
     update_url,
 };
 use shulkersync::diagnostics::{DiagnosticContext, collect_and_upload_diagnostics};
+use shulkersync::distant_horizons::{
+    DistantHorizonsConfigOutcome, disable_gc_warning_in_dh_config, has_distant_horizons_mod,
+};
 use shulkersync::iris_properties::{IrisPropertiesOutcome, sync_shader_in_iris_properties};
 use shulkersync::java::ensure_java;
 use shulkersync::launcher::{
@@ -31,7 +34,9 @@ use shulkersync::launcher::{
 use shulkersync::manifest::{
     Manifest, OptionalSelection, build_http_client, fetch_manifest, validate_http_url,
 };
-use shulkersync::memory::{RamAllocation, format_gb_label};
+use shulkersync::memory::{
+    GENERATIONAL_ZGC_MIN_JAVA, JAVA21_ZGC_TAIL_ARGS, RamAllocation, format_gb_label,
+};
 use shulkersync::modloader::{
     ModloaderInstallOutcome, ModloaderInstallRequest, ensure_modloader_installed,
     should_install_modloader,
@@ -649,6 +654,18 @@ impl WorkerState {
                 resolved.game_dir.display()
             )));
         }
+        if manifest.minecraft.required_java >= GENERATIONAL_ZGC_MIN_JAVA
+            && matches!(
+                resolved.mode,
+                LauncherMode::Standard | LauncherMode::PrismInstance
+            )
+        {
+            self.emit(WorkerEvent::Log(format!(
+                "Motor Java {} optimizado en {} con Generational ZGC ({JAVA21_ZGC_TAIL_ARGS}).",
+                manifest.minecraft.required_java,
+                resolved.mode.label()
+            )));
+        }
 
         // Sincronización diferencial concurrente y atómica de archivos.
         self.emit(WorkerEvent::Status("Sincronizando archivos del servidor...".to_string()));
@@ -858,6 +875,24 @@ impl WorkerState {
                 self.emit(WorkerEvent::Warning(format!(
                     "No se pudo actualizar resourcePacks en options.txt (tu archivo no fue modificado): {err}"
                 )));
+            }
+        }
+
+        if has_distant_horizons_mod(enabled_rp_paths.iter().map(String::as_str)) {
+            match disable_gc_warning_in_dh_config(&resolved.game_dir) {
+                Ok(DistantHorizonsConfigOutcome::Created)
+                | Ok(DistantHorizonsConfigOutcome::Updated) => {
+                    self.emit(WorkerEvent::Log(
+                        "Distant Horizons configurado (aviso de Garbage Collector en chat desactivado)."
+                            .to_string(),
+                    ));
+                }
+                Ok(DistantHorizonsConfigOutcome::Unchanged) => {}
+                Err(err) => {
+                    self.emit(WorkerEvent::Warning(format!(
+                        "No se pudo actualizar config/DistantHorizons.toml: {err}"
+                    )));
+                }
             }
         }
 

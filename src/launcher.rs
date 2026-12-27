@@ -19,7 +19,9 @@ use thiserror::Error;
 use crate::config::LOCKFILE_NAME;
 use crate::fs_util::write_atomic_sync;
 use crate::manifest::{Manifest, ModloaderSpec};
-use crate::memory::{RamAllocation, apply_ram_to_java_args};
+use crate::memory::{
+    GENERATIONAL_ZGC_MIN_JAVA, RamAllocation, apply_java_args_for_java, apply_prism_jvm_args,
+};
 
 pub const PRISM_PACK_FILE: &str = "mmc-pack.json";
 pub const PRISM_INSTANCE_CFG_FILE: &str = "instance.cfg";
@@ -975,7 +977,12 @@ pub fn prepare_launcher_target(
 
     match target.mode {
         LauncherMode::PrismInstance => {
-            ensure_prism_instance_cfg(&target.root_dir, &manifest.server.name, ram_allocation)?;
+            ensure_prism_instance_cfg(
+                &target.root_dir,
+                &manifest.server.name,
+                ram_allocation,
+                manifest.minecraft.required_java,
+            )?;
             update_prism_mmc_pack_for_modloader(
                 &target.root_dir,
                 &manifest.minecraft.version,
@@ -984,13 +991,14 @@ pub fn prepare_launcher_target(
         }
         LauncherMode::Standard => {
             let mc_dir = target.mc_dir.as_deref().unwrap_or(&target.root_dir);
-            update_standard_launcher_profile(
+            update_standard_launcher_profile_for_java(
                 mc_dir,
                 &manifest.server.slug,
                 &manifest.server.name,
                 &version_id,
                 &target.game_dir,
                 ram_allocation,
+                manifest.minecraft.required_java,
             )?;
         }
         LauncherMode::TLauncher => {
@@ -1006,13 +1014,15 @@ pub fn prepare_launcher_target(
     Ok(())
 }
 
-/// Creates a minimal `instance.cfg` if missing, and when `ram_allocation` is `Some`,
-/// sets `OverrideMemory`, `MinMemAlloc`, and `MaxMemAlloc` under `[General]` atomically
+/// Creates a minimal `instance.cfg` if missing, and updates memory (`OverrideMemory`,
+/// `MinMemAlloc`, `MaxMemAlloc`) when `ram_allocation` is `Some`, as well as Java 21+
+/// Generational ZGC arguments (`OverrideJavaArgs=true`, `JvmArgs`) under `[General]` atomically
 /// (with `.bak` backup when mutating an existing file).
 fn ensure_prism_instance_cfg(
     instance_dir: &Path,
     server_name: &str,
     ram_allocation: Option<RamAllocation>,
+    required_java: u32,
 ) -> Result<(), LauncherError> {
     let cfg_path = instance_dir.join(PRISM_INSTANCE_CFG_FILE);
     if !cfg_path.exists() {
@@ -1025,13 +1035,17 @@ fn ensure_prism_instance_cfg(
                 ram.min_mb, ram.max_mb
             ));
         }
+        if let Some(jvm_args) = apply_prism_jvm_args(None, required_java) {
+            content.push_str(&format!("OverrideJavaArgs=true\nJvmArgs={jvm_args}\n"));
+        }
         return write_atomic_sync(&cfg_path, content.as_bytes(), false)
             .map_err(|(path, source)| LauncherError::Io { path, source });
     }
 
-    let Some(ram) = ram_allocation else {
+    let optimize_gc = required_java >= GENERATIONAL_ZGC_MIN_JAVA;
+    if ram_allocation.is_none() && !optimize_gc {
         return Ok(());
-    };
+    }
 
     let raw = fs::read_to_string(&cfg_path).map_err(|source| LauncherError::Io {
         path: cfg_path.clone(),
@@ -1048,12 +1062,23 @@ fn ensure_prism_instance_cfg(
         lines.pop();
     }
 
-    let min_str = ram.min_mb.to_string();
-    let max_str = ram.max_mb.to_string();
     let mut changed = false;
-    changed |= upsert_ini_general_key(&mut lines, "OverrideMemory", "true");
-    changed |= upsert_ini_general_key(&mut lines, "MinMemAlloc", &min_str);
-    changed |= upsert_ini_general_key(&mut lines, "MaxMemAlloc", &max_str);
+    if let Some(ram) = ram_allocation {
+        let min_str = ram.min_mb.to_string();
+        let max_str = ram.max_mb.to_string();
+        changed |= upsert_ini_general_key(&mut lines, "OverrideMemory", "true");
+        changed |= upsert_ini_general_key(&mut lines, "MinMemAlloc", &min_str);
+        changed |= upsert_ini_general_key(&mut lines, "MaxMemAlloc", &max_str);
+    }
+    if optimize_gc {
+        let existing_jvm_args = read_ini_general_key(&lines, "JvmArgs");
+        if let Some(updated_jvm_args) =
+            apply_prism_jvm_args(existing_jvm_args.as_deref(), required_java)
+        {
+            changed |= upsert_ini_general_key(&mut lines, "OverrideJavaArgs", "true");
+            changed |= upsert_ini_general_key(&mut lines, "JvmArgs", &updated_jvm_args);
+        }
+    }
 
     if !changed {
         return Ok(());
@@ -1068,17 +1093,23 @@ fn ensure_prism_instance_cfg(
         .map_err(|(path, source)| LauncherError::Io { path, source })
 }
 
-/// Actualiza o inserta `key=value` dentro de la sección `[General]` de un INI de Prism/MultiMC,
-/// preservando cualquier otra sección (`[Section]`) y comentario del archivo.
-fn upsert_ini_general_key(lines: &mut Vec<String>, key: &str, value: &str) -> bool {
+/// Lee el valor de `key=` dentro de la sección `[General]` de un INI de Prism/MultiMC.
+fn read_ini_general_key(lines: &[String], key: &str) -> Option<String> {
     let prefix = format!("{key}=");
-    let desired = format!("{key}={value}");
+    let (section_start, section_end) = ini_general_section_bounds(lines);
+    lines[section_start..section_end].iter().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(&prefix)
+            .map(|val| val.trim().to_string())
+    })
+}
 
+fn ini_general_section_bounds(lines: &[String]) -> (usize, usize) {
     let general_header = lines
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case("[General]"));
 
-    let (section_start, section_end) = if let Some(start) = general_header {
+    if let Some(start) = general_header {
         let next_section = lines[start + 1..]
             .iter()
             .position(|l| {
@@ -1097,7 +1128,15 @@ fn upsert_ini_general_key(lines: &mut Vec<String>, key: &str, value: &str) -> bo
             })
             .unwrap_or(lines.len());
         (0, first_section)
-    };
+    }
+}
+
+/// Actualiza o inserta `key=value` dentro de la sección `[General]` de un INI de Prism/MultiMC,
+/// preservando cualquier otra sección (`[Section]`) y comentario del archivo.
+fn upsert_ini_general_key(lines: &mut Vec<String>, key: &str, value: &str) -> bool {
+    let prefix = format!("{key}=");
+    let desired = format!("{key}={value}");
+    let (section_start, section_end) = ini_general_section_bounds(lines);
 
     if let Some(rel_idx) = lines[section_start..section_end]
         .iter()
@@ -1245,9 +1284,6 @@ fn format_iso8601_utc(time: SystemTime) -> String {
 /// setting `"lastVersionId"` (`neoforge-<ver>` or Minecraft version), `"gameDir"`, `"lastUsed"`, and
 /// sensible defaults (`"created"`, `"icon"`) when creating a new profile, while preserving all unrelated
 /// profiles and user-customized keys, with `.bak` backup and atomic write.
-///
-/// When `ram_allocation` is `Some`, updates `-Xms` and `-Xmx` inside `"javaArgs"` (preserving any other
-/// custom JVM flags). When `ram_allocation` is `None`, `"javaArgs"` is left completely untouched.
 pub fn update_standard_launcher_profile(
     mc_dir: &Path,
     server_slug: &str,
@@ -1255,6 +1291,29 @@ pub fn update_standard_launcher_profile(
     last_version_id: &str,
     game_dir: &Path,
     ram_allocation: Option<RamAllocation>,
+) -> Result<PathBuf, LauncherError> {
+    update_standard_launcher_profile_for_java(
+        mc_dir,
+        server_slug,
+        server_name,
+        last_version_id,
+        game_dir,
+        ram_allocation,
+        GENERATIONAL_ZGC_MIN_JAVA,
+    )
+}
+
+/// Variante de [`update_standard_launcher_profile`] que recibe la versión mínima de Java requerida:
+/// para Java 21+ configura Generational ZGC (`-XX:+UseZGC -XX:+ZGenerational`), limpiando flags
+/// G1GC previos; para Java < 21 conserva G1GC y solo modifica `javaArgs` si `ram_allocation` es `Some`.
+pub fn update_standard_launcher_profile_for_java(
+    mc_dir: &Path,
+    server_slug: &str,
+    server_name: &str,
+    last_version_id: &str,
+    game_dir: &Path,
+    ram_allocation: Option<RamAllocation>,
+    required_java: u32,
 ) -> Result<PathBuf, LauncherError> {
     let profiles_path = mc_dir.join(STANDARD_PROFILES_FILE);
     let mut root = if profiles_path.exists() {
@@ -1305,9 +1364,10 @@ pub fn update_standard_launcher_profile(
     profile_obj
         .entry("icon".to_string())
         .or_insert_with(|| Value::String("Furnace".to_string()));
-    if let Some(ram) = ram_allocation {
-        let existing_args = profile_obj.get("javaArgs").and_then(Value::as_str);
-        let updated_args = apply_ram_to_java_args(existing_args, ram);
+    let existing_args = profile_obj.get("javaArgs").and_then(Value::as_str);
+    if let Some(updated_args) =
+        apply_java_args_for_java(existing_args, ram_allocation, required_java)
+    {
         profile_obj.insert("javaArgs".to_string(), Value::String(updated_args));
     }
     profile_obj
@@ -1549,7 +1609,7 @@ mod tests {
         assert!(target.install_modloader);
         assert_eq!(target.game_dir, mc_dir.join("instances").join("end-realms"));
 
-        // When ram_allocation is None, user's custom javaArgs (-Xmx6G) is left untouched
+        // When ram_allocation is None on Java 21+, preserves user's -Xmx6G and adds Generational ZGC
         prepare_launcher_target(&target, &manifest, None)?;
         assert!(target.game_dir.is_dir());
 
@@ -1569,13 +1629,13 @@ mod tests {
         // Existing custom fields preserved; lastVersionId, gameDir, and lastUsed updated
         let srv = &updated["profiles"]["end-realms"];
         assert_eq!(srv["name"], "Mi Perfil Personalizado");
-        assert_eq!(srv["javaArgs"], "-Xmx6G");
+        assert_eq!(srv["javaArgs"], "-Xmx6G -XX:+UseZGC -XX:+ZGenerational");
         assert_eq!(srv["lastVersionId"], "neoforge-21.1.268");
         assert_eq!(srv["gameDir"], target.game_dir.to_string_lossy().as_ref());
         assert!(srv["created"].as_str().is_some_and(|s| s.ends_with('Z')));
         assert!(srv["lastUsed"].as_str().is_some_and(|s| s.ends_with('Z')));
 
-        // Fresh profile with RAM allocation applies -Xms/-Xmx + G1GC flags
+        // Fresh profile with RAM allocation on Java 21 applies -Xms/-Xmx + Generational ZGC flags
         let fresh_dir = tempdir()?;
         fs::write(
             fresh_dir.path().join(STANDARD_PROFILES_FILE),
@@ -1596,7 +1656,7 @@ mod tests {
         assert_eq!(fresh_srv["icon"], "Furnace");
         assert_eq!(
             fresh_srv["javaArgs"],
-            apply_ram_to_java_args(None, RamAllocation::new(4096, 6144))
+            "-Xms4G -Xmx6G -XX:+UseZGC -XX:+ZGenerational"
         );
         assert_eq!(fresh_srv["lastVersionId"], "neoforge-21.1.268");
         assert_eq!(
@@ -1801,23 +1861,29 @@ mod tests {
         let original = "[General]\nConfigVersion=1.2\nname=MyPack\nMaxMemAlloc=2048\n[Custom]\nFoo=Bar\n";
         fs::write(&cfg_path, original)?;
 
-        // With None, existing instance.cfg must remain untouched (no .bak written)
-        ensure_prism_instance_cfg(dir.path(), "MyPack", None)?;
+        // With None and Java 17, existing instance.cfg must remain untouched (no .bak written)
+        ensure_prism_instance_cfg(dir.path(), "MyPack", None, 17)?;
         assert_eq!(fs::read_to_string(&cfg_path)?, original);
         assert!(!dir.path().join("instance.cfg.bak").exists());
 
-        // With Some(ram), updates [General] memory keys with .bak backup and keeps [Custom] intact
-        ensure_prism_instance_cfg(dir.path(), "MyPack", Some(RamAllocation::new(3072, 6144)))?;
+        // With Some(ram) on Java 21, updates [General] memory + Generational ZGC keys with .bak backup and keeps [Custom] intact
+        ensure_prism_instance_cfg(dir.path(), "MyPack", Some(RamAllocation::new(3072, 6144)), 21)?;
         assert_eq!(fs::read_to_string(dir.path().join("instance.cfg.bak"))?, original);
         let updated = fs::read_to_string(&cfg_path)?;
         assert!(updated.contains("OverrideMemory=true\n"));
         assert!(updated.contains("MinMemAlloc=3072\n"));
         assert!(updated.contains("MaxMemAlloc=6144\n"));
+        assert!(updated.contains("OverrideJavaArgs=true\n"));
+        assert!(updated.contains("JvmArgs=-XX:+UseZGC -XX:+ZGenerational\n"));
         assert!(updated.contains("[Custom]\nFoo=Bar\n"));
-        // Verify memory keys stayed inside [General], before [Custom]
+        // Verify memory and JVM keys stayed inside [General], before [Custom]
         let custom_pos = updated.find("[Custom]").ok_or("missing [Custom]")?;
         let min_pos = updated.find("MinMemAlloc=3072").ok_or("missing MinMemAlloc")?;
+        let jvm_pos = updated
+            .find("JvmArgs=-XX:+UseZGC -XX:+ZGenerational")
+            .ok_or("missing JvmArgs")?;
         assert!(min_pos < custom_pos);
+        assert!(jvm_pos < custom_pos);
 
         Ok(())
     }

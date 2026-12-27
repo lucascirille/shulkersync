@@ -1,6 +1,6 @@
 [package]
 name = "shulkersync"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Universal Minecraft modpack installer and synchronizer"
 
@@ -45,5 +45,5 @@ opt-level = "s"
 strip = true
 
 [package.metadata.shulkersync]
-min_required_version = "0.2.3"
-release_notes = "Actualización obligatoria: selector desplegable de shader activo en Iris (basado en Mejoras visuales) y mejora de nombres y descripciones de mods/configs opcionales."
+min_required_version = "0.2.4"
+release_notes = "Actualización obligatoria: optimiza Java 21 con Generational ZGC para Distant Horizons (Launcher Oficial y Prism/MultiMC) y oculta el aviso de Garbage Collector en chat."

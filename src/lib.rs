@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod diagnostics;
+pub mod distant_horizons;
 pub mod fs_util;
 pub mod iris_properties;
 pub mod java;
