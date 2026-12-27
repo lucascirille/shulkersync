@@ -431,6 +431,26 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
 
     const CATALOG: &[(&str, &str, &str)] = &[
         (
+            "sodiumdynamiclightsclienttoml",
+            "Configuración de luces dinámicas",
+            "Activa Sodium Dynamic Lights en modo Fast (antorchas en mano y tiradas, jugadores, TNT y creepers).",
+        ),
+        (
+            "sodiumdynamiclights",
+            "Sodium Dynamic Lights",
+            "Iluminación dinámica en tiempo real al llevar antorchas u objetos luminosos en la mano.",
+        ),
+        (
+            "sodiumoptionsapi",
+            "Sodium Options API",
+            "API de opciones de Sodium requerida por Sodium Dynamic Lights.",
+        ),
+        (
+            "txnilib",
+            "TxniLib",
+            "Librería base requerida por Sodium Dynamic Lights.",
+        ),
+        (
             "sodium",
             "Sodium",
             "Optimiza el motor gráfico de Minecraft y aumenta notablemente los FPS.",
@@ -469,6 +489,56 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
             "freshanimations",
             "Fresh Animations",
             "Paquete de recursos que añade animaciones fluidas y expresivas a los mobs.",
+        ),
+        (
+            "betterleaves",
+            "Motschen's Better Leaves",
+            "Hace las copas de los árboles más frondosas y naturales manteniendo el estilo vanilla.",
+        ),
+        (
+            "vanillaexperience",
+            "Vanilla Experience+",
+            "Refina texturas, ítems y detalles del juego conservando la estética original de Minecraft.",
+        ),
+        (
+            "explosiveenhancement",
+            "Explosive Enhancement",
+            "Mejora visualmente las explosiones con partículas y ondas más realistas.",
+        ),
+        (
+            "complementaryreimagined",
+            "Complementary Shaders - Reimagined",
+            "Shader estilo Vanilla+ con iluminación, agua y nubes mejoradas (compatible con Distant Horizons).",
+        ),
+        (
+            "xaerowaystonescompatibility",
+            "Xaero's Map x Waystones",
+            "Crea waypoints automáticamente en el mapa al descubrir o activar un Waystone.",
+        ),
+        (
+            "mousetweaks",
+            "Mouse Tweaks",
+            "Mejora la gestión del inventario permitiendo arrastrar ítems con clic sostenido.",
+        ),
+        (
+            "makeupultrafast",
+            "MakeUp - Ultra Fast",
+            "Shader ultraliviano pensado como alternativa de alto rendimiento para PCs de gama baja.",
+        ),
+        (
+            "enhancedcelestials2shaders",
+            "Enhanced Celestials 2: Shaders",
+            "Puente de compatibilidad para ver los colores de las lunas especiales con Iris y shaders.",
+        ),
+        (
+            "distanthorizons",
+            "Distant Horizons",
+            "Extiende drásticamente la distancia de visión generando terreno simplificado (LODs) en el horizonte.",
+        ),
+        (
+            "irisproperties",
+            "Configuración inicial de Iris",
+            "Preselecciona el shader activo al iniciar el juego.",
         ),
         (
             "iris",

@@ -21,6 +21,7 @@ use shulkersync::config::{
     update_url,
 };
 use shulkersync::diagnostics::{DiagnosticContext, collect_and_upload_diagnostics};
+use shulkersync::iris_properties::{IrisPropertiesOutcome, sync_shader_in_iris_properties};
 use shulkersync::java::ensure_java;
 use shulkersync::launcher::{
     LauncherMode, ResolvedLauncherTarget, check_tlauncher_untracked_mods_warning,
@@ -547,6 +548,7 @@ impl WorkerState {
         selection: OptionalSelection,
         ram_allocation: Option<RamAllocation>,
         keybinds_action: KeybindsAction,
+        active_shader: Option<Option<String>>,
         repair: bool,
     ) {
         if is_minecraft_running() {
@@ -679,6 +681,7 @@ impl WorkerState {
                     &report,
                     previous_lockfile.as_ref(),
                     keybinds_action,
+                    active_shader,
                 )
                 .await;
 
@@ -789,6 +792,7 @@ impl WorkerState {
         report: &SyncReport,
         previous_lockfile: Option<&Lockfile>,
         keybinds_action: KeybindsAction,
+        active_shader: Option<Option<String>>,
     ) {
         if let Some(address) = manifest.server.address.as_deref() {
             match ensure_server_in_servers_dat(&resolved.game_dir, &manifest.server.name, address) {
@@ -854,6 +858,41 @@ impl WorkerState {
                 self.emit(WorkerEvent::Warning(format!(
                     "No se pudo actualizar resourcePacks en options.txt (tu archivo no fue modificado): {err}"
                 )));
+            }
+        }
+
+        if let Some(shader_choice) = active_shader {
+            match sync_shader_in_iris_properties(&resolved.game_dir, shader_choice.as_deref()) {
+                Ok(IrisPropertiesOutcome::Created {
+                    enable_shaders: true,
+                    shader_pack: Some(pack),
+                })
+                | Ok(IrisPropertiesOutcome::Updated {
+                    enable_shaders: true,
+                    shader_pack: Some(pack),
+                }) => {
+                    self.emit(WorkerEvent::Log(format!(
+                        "Iris configurado con shader activo: {pack}"
+                    )));
+                }
+                Ok(IrisPropertiesOutcome::Created {
+                    enable_shaders: false,
+                    ..
+                })
+                | Ok(IrisPropertiesOutcome::Updated {
+                    enable_shaders: false,
+                    ..
+                }) => {
+                    self.emit(WorkerEvent::Log(
+                        "Iris configurado con shaders desactivados.".to_string(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.emit(WorkerEvent::Warning(format!(
+                        "No se pudo actualizar config/iris.properties: {err}"
+                    )));
+                }
             }
         }
 
@@ -1277,6 +1316,7 @@ async fn run_worker(
                         selection,
                         ram_allocation,
                         keybinds_action,
+                        active_shader,
                         repair,
                     } => {
                         state
@@ -1286,6 +1326,7 @@ async fn run_worker(
                                 selection,
                                 ram_allocation,
                                 keybinds_action,
+                                active_shader,
                                 repair,
                             )
                             .await;

@@ -153,6 +153,9 @@ pub struct UserPreferences {
     /// Override manual del usuario sobre los sliders de RAM (`None` = seguir valor recomendado por `sysinfo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_ram_mb: Option<RamAllocation>,
+    /// Shader elegido por el usuario en el desplegable de Iris (`None` = automático, `Some("")` = desactivado).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_shader_pack: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -166,6 +169,7 @@ impl Default for UserPreferences {
             enabled_optional_files: Vec::new(),
             manage_launcher_ram: true,
             custom_ram_mb: None,
+            active_shader_pack: None,
         }
     }
 }
@@ -280,6 +284,7 @@ mod tests {
             enabled_optional_files: vec!["resourcepacks/FreshAnimations.zip".to_string()],
             manage_launcher_ram: false,
             custom_ram_mb: Some(RamAllocation::new(3072, 6144)),
+            active_shader_pack: Some("ComplementaryReimagined_r5.10.1.zip".to_string()),
         };
 
         save_preferences(&pref_path, &original)?;

@@ -7,6 +7,7 @@
 pub mod config;
 pub mod diagnostics;
 pub mod fs_util;
+pub mod iris_properties;
 pub mod java;
 pub mod launcher;
 pub mod manifest;

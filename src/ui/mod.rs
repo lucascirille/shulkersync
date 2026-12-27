@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{APP_NAME, AppPaths, UserPreferences, save_preferences};
 use crate::diagnostics::UploadedDiagnostic;
+use crate::iris_properties::shader_pack_filename_from_path;
 use crate::launcher::{
     DetectedLauncher, LauncherMode, default_minecraft_dir, detect_launcher_mode,
     discover_installed_launchers, is_prism_root_dir,
@@ -109,6 +110,7 @@ pub enum UiCommand {
         selection: OptionalSelection,
         ram_allocation: Option<RamAllocation>,
         keybinds_action: KeybindsAction,
+        active_shader: Option<Option<String>>,
         repair: bool,
     },
     ApplyPendingKeybindsOnly {
@@ -181,6 +183,7 @@ pub struct ShulkerSyncApp {
     detected_mode: LauncherMode,
     mode_override: Option<LauncherMode>,
     optional_selection: OptionalSelection,
+    active_shader_pack: Option<String>,
     expanded_categories: HashSet<FileCategory>,
     excluded_keybinds: HashSet<String>,
     expanded_keybinds: bool,
@@ -314,6 +317,7 @@ impl ShulkerSyncApp {
             detected_mode,
             mode_override,
             optional_selection,
+            active_shader_pack: prefs.active_shader_pack,
             expanded_categories: HashSet::new(),
             excluded_keybinds: HashSet::new(),
             expanded_keybinds: false,
@@ -601,6 +605,7 @@ impl ShulkerSyncApp {
             enabled_optional_files: self.optional_selection.enabled_files.clone(),
             manage_launcher_ram: self.manage_launcher_ram,
             custom_ram_mb,
+            active_shader_pack: self.active_shader_pack.clone(),
         };
         if let Err(err) = save_preferences(&paths.preferences_path(), &prefs) {
             self.push_log(format!("[WARN] No se pudieron guardar preferencias: {err}"));
@@ -708,14 +713,57 @@ impl ShulkerSyncApp {
             }
         });
 
+        let active_shader = self
+            .pack_summary
+            .as_ref()
+            .and_then(|s| self.effective_active_shader(&s.optional_files));
+
         let _ = self.cmd_tx.send(UiCommand::Sync {
             path,
             mode: self.effective_mode(),
             selection: self.optional_selection.clone(),
             ram_allocation: self.effective_ram_allocation(),
             keybinds_action,
+            active_shader,
             repair,
         });
+    }
+
+    fn enabled_shader_items<'a>(
+        &self,
+        all_optional_files: &'a [OptionalFileItem],
+    ) -> Vec<(&'a OptionalFileItem, &'a str)> {
+        all_optional_files
+            .iter()
+            .filter_map(|item| {
+                let filename = shader_pack_filename_from_path(&item.path)?;
+                self.optional_selection
+                    .is_file_enabled(&item.path, item.category)
+                    .then_some((item, filename))
+            })
+            .collect()
+    }
+
+    /// Resuelve el shader que se escribirá en `config/iris.properties` según los shaders
+    /// seleccionados actualmente en `Mejoras visuales recomendadas`:
+    /// - `None`: no hay shaders seleccionados (no toca `iris.properties`).
+    /// - `Some(None)`: el usuario eligió explícitamente desactivar shaders.
+    /// - `Some(Some(filename))`: shader activo a configurar en Iris.
+    fn effective_active_shader(
+        &self,
+        all_optional_files: &[OptionalFileItem],
+    ) -> Option<Option<String>> {
+        let enabled = self.enabled_shader_items(all_optional_files);
+        if enabled.is_empty() {
+            return None;
+        }
+        match self.active_shader_pack.as_deref() {
+            Some("") => Some(None),
+            Some(chosen) if enabled.iter().any(|(_, fname)| *fname == chosen) => {
+                Some(Some(chosen.to_string()))
+            }
+            _ => Some(Some(enabled[0].1.to_string())),
+        }
     }
 
     fn selected_keybind_keys(&self, list: &[RecommendedKeybind]) -> Vec<String> {
@@ -1503,20 +1551,37 @@ impl ShulkerSyncApp {
 
             ui.add_space(6.0);
 
-            for &category in &available {
+            let mut categories_to_render = available.clone();
+            let has_enabled_shaders = !self.enabled_shader_items(&all_optional_files).is_empty();
+            if has_enabled_shaders && !categories_to_render.contains(&FileCategory::ClientConfig) {
+                categories_to_render.push(FileCategory::ClientConfig);
+            }
+
+            for &category in &categories_to_render {
                 let items: Vec<&OptionalFileItem> = all_optional_files
                     .iter()
                     .filter(|item| item.category == category)
                     .collect();
                 let item_paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+                let show_shader_picker =
+                    category == FileCategory::ClientConfig && has_enabled_shaders;
+                let has_expandable_content = !items.is_empty() || show_shader_picker;
 
                 let (selected_count, total_count) = if item_paths.is_empty() {
-                    let on = usize::from(
-                        self.optional_selection
-                            .enabled_categories
-                            .contains(&category),
-                    );
-                    (on, 1)
+                    if show_shader_picker {
+                        let active = self
+                            .effective_active_shader(&all_optional_files)
+                            .flatten()
+                            .is_some();
+                        (usize::from(active), 1)
+                    } else {
+                        let on = usize::from(
+                            self.optional_selection
+                                .enabled_categories
+                                .contains(&category),
+                        );
+                        (on, 1)
+                    }
                 } else {
                     self.optional_selection
                         .category_counts(category, &item_paths)
@@ -1544,7 +1609,7 @@ impl ShulkerSyncApp {
                     }
 
                     let mut toggle_expand = false;
-                    if !items.is_empty() {
+                    if has_expandable_content {
                         let chevron_color = if is_expanded {
                             SHULKER_VIOLET_HOVER
                         } else {
@@ -1561,12 +1626,12 @@ impl ShulkerSyncApp {
                                 .frame(false),
                         )
                         .clicked()
-                        && !items.is_empty()
+                        && has_expandable_content
                     {
                         toggle_expand = true;
                     }
 
-                    if !items.is_empty() {
+                    if has_expandable_content {
                         let count_color = if is_all {
                             ENDER_EMERALD
                         } else if is_partial {
@@ -1596,7 +1661,7 @@ impl ShulkerSyncApp {
                     }
                 });
 
-                if is_expanded && !items.is_empty() {
+                if is_expanded && has_expandable_content {
                     ui.indent(format!("recommended_group_{category:?}"), |ui| {
                         Frame::new()
                             .fill(END_VOID)
@@ -1606,64 +1671,66 @@ impl ShulkerSyncApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
 
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{selected_count} de {total_count} seleccionados"
-                                        ))
-                                        .small()
-                                        .color(PURPUR_MIST),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.is_busy && selected_count > 0,
-                                                    Button::new(
-                                                        RichText::new("Ninguno")
-                                                            .small()
-                                                            .color(PURPUR_MIST),
+                                if !items.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{selected_count} de {total_count} seleccionados"
+                                            ))
+                                            .small()
+                                            .color(PURPUR_MIST),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.is_busy && selected_count > 0,
+                                                        Button::new(
+                                                            RichText::new("Ninguno")
+                                                                .small()
+                                                                .color(PURPUR_MIST),
+                                                        )
+                                                        .fill(PURPUR_ELEVATED)
+                                                        .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                                        .corner_radius(CornerRadius::same(6)),
                                                     )
-                                                    .fill(PURPUR_ELEVATED)
-                                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
-                                                    .corner_radius(CornerRadius::same(6)),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.optional_selection.set_category_all(
-                                                    category,
-                                                    false,
-                                                    &item_paths,
-                                                );
-                                                changed = true;
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    !self.is_busy && !is_all,
-                                                    Button::new(
-                                                        RichText::new("Todos")
-                                                            .small()
-                                                            .color(END_PEARL),
+                                                    .clicked()
+                                                {
+                                                    self.optional_selection.set_category_all(
+                                                        category,
+                                                        false,
+                                                        &item_paths,
+                                                    );
+                                                    changed = true;
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.is_busy && !is_all,
+                                                        Button::new(
+                                                            RichText::new("Todos")
+                                                                .small()
+                                                                .color(END_PEARL),
+                                                        )
+                                                        .fill(PURPUR_ELEVATED)
+                                                        .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                                        .corner_radius(CornerRadius::same(6)),
                                                     )
-                                                    .fill(PURPUR_ELEVATED)
-                                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
-                                                    .corner_radius(CornerRadius::same(6)),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.optional_selection.set_category_all(
-                                                    category,
-                                                    true,
-                                                    &item_paths,
-                                                );
-                                                changed = true;
-                                            }
-                                        },
-                                    );
-                                });
+                                                    .clicked()
+                                                {
+                                                    self.optional_selection.set_category_all(
+                                                        category,
+                                                        true,
+                                                        &item_paths,
+                                                    );
+                                                    changed = true;
+                                                }
+                                            },
+                                        );
+                                    });
 
-                                ui.add_space(4.0);
+                                    ui.add_space(4.0);
+                                }
 
                                 for (idx, item) in items.iter().enumerate() {
                                     if idx > 0 {
@@ -1726,6 +1793,98 @@ impl ShulkerSyncApp {
                                             });
                                         }
                                     });
+                                }
+
+                                if show_shader_picker {
+                                    let enabled_shaders =
+                                        self.enabled_shader_items(&all_optional_files);
+                                    if !enabled_shaders.is_empty() {
+                                        if !items.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.separator();
+                                            ui.add_space(4.0);
+                                        }
+
+                                        let current = self
+                                            .effective_active_shader(&all_optional_files)
+                                            .flatten();
+                                        let current_label = match current.as_deref() {
+                                            Some(fname) => enabled_shaders
+                                                .iter()
+                                                .find(|(_, f)| *f == fname)
+                                                .map(|(it, _)| it.display_name.as_str())
+                                                .unwrap_or(fname),
+                                            None => "Ninguno (desactivado)",
+                                        };
+
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Shader activo en Iris")
+                                                        .strong()
+                                                        .color(END_PEARL),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add_enabled_ui(!self.is_busy, |ui| {
+                                                            ComboBox::from_id_salt(
+                                                                "active_iris_shader_combo",
+                                                            )
+                                                            .selected_text(current_label)
+                                                            .width(230.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for (shader_item, fname) in
+                                                                    &enabled_shaders
+                                                                {
+                                                                    let is_selected =
+                                                                        current.as_deref()
+                                                                            == Some(*fname);
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            is_selected,
+                                                                            &shader_item
+                                                                                .display_name,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        self.active_shader_pack =
+                                                                            Some(
+                                                                                (*fname)
+                                                                                    .to_string(),
+                                                                            );
+                                                                        changed = true;
+                                                                    }
+                                                                }
+                                                                let is_none = current.is_none();
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        is_none,
+                                                                        "Ninguno (desactivado)",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.active_shader_pack =
+                                                                        Some(String::new());
+                                                                    changed = true;
+                                                                }
+                                                            });
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(
+                                                    "Elige cuál de los shaders marcados en Mejoras visuales se activa al abrir el juego.",
+                                                )
+                                                .small()
+                                                .color(PURPUR_MIST),
+                                            );
+                                        });
+                                    }
                                 }
                             });
                     });
