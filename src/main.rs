@@ -22,20 +22,21 @@ use shulkersync::config::{
 };
 use shulkersync::diagnostics::{DiagnosticContext, collect_and_upload_diagnostics};
 use shulkersync::distant_horizons::{
-    DistantHorizonsConfigOutcome, disable_gc_warning_in_dh_config, has_distant_horizons_mod,
+    DistantHorizonsConfigOutcome, has_distant_horizons_mod, sync_dh_config,
 };
 use shulkersync::iris_properties::{IrisPropertiesOutcome, sync_shader_in_iris_properties};
 use shulkersync::java::ensure_java;
 use shulkersync::launcher::{
     LauncherMode, ResolvedLauncherTarget, check_tlauncher_untracked_mods_warning,
-    is_minecraft_running, prepare_launcher_target, resolve_launcher_target,
+    is_minecraft_running, prepare_launcher_target_with_gc, resolve_launcher_target,
     resolve_prism_game_dir,
 };
 use shulkersync::manifest::{
     Manifest, OptionalSelection, build_http_client, fetch_manifest, validate_http_url,
 };
 use shulkersync::memory::{
-    GENERATIONAL_ZGC_MIN_JAVA, JAVA21_ZGC_TAIL_ARGS, RamAllocation, format_gb_label,
+    JAVA21_ZGC_TAIL_ARGS, RamAllocation, detect_cpu_threads, format_gb_label,
+    should_use_generational_zgc,
 };
 use shulkersync::modloader::{
     ModloaderInstallOutcome, ModloaderInstallRequest, ensure_modloader_installed,
@@ -622,7 +623,21 @@ impl WorkerState {
             resolved.mode.label()
         )));
         self.emit(WorkerEvent::Progress(0.26));
-        if let Err(err) = prepare_launcher_target(&resolved, &manifest, ram_allocation) {
+        let selected_has_dh = has_distant_horizons_mod(
+            manifest
+                .files_for_selection(&selection)
+                .into_iter()
+                .map(|f| f.path.as_str()),
+        );
+        let cpu_threads = detect_cpu_threads();
+        let use_zgc = should_use_generational_zgc(
+            manifest.minecraft.required_java,
+            cpu_threads,
+            selected_has_dh,
+        );
+        if let Err(err) =
+            prepare_launcher_target_with_gc(&resolved, &manifest, ram_allocation, use_zgc)
+        {
             self.emit(WorkerEvent::Error(format!(
                 "Error configurando el launcher: {err}"
             )));
@@ -654,17 +669,27 @@ impl WorkerState {
                 resolved.game_dir.display()
             )));
         }
-        if manifest.minecraft.required_java >= GENERATIONAL_ZGC_MIN_JAVA
-            && matches!(
-                resolved.mode,
-                LauncherMode::Standard | LauncherMode::PrismInstance
-            )
-        {
-            self.emit(WorkerEvent::Log(format!(
-                "Motor Java {} optimizado en {} con Generational ZGC ({JAVA21_ZGC_TAIL_ARGS}).",
-                manifest.minecraft.required_java,
-                resolved.mode.label()
-            )));
+        if matches!(
+            resolved.mode,
+            LauncherMode::Standard | LauncherMode::PrismInstance
+        ) {
+            if use_zgc {
+                self.emit(WorkerEvent::Log(format!(
+                    "Motor Java {} optimizado en {} con Generational ZGC ({JAVA21_ZGC_TAIL_ARGS}) para Distant Horizons ({cpu_threads} hilos).",
+                    manifest.minecraft.required_java,
+                    resolved.mode.label()
+                )));
+            } else {
+                self.emit(WorkerEvent::Log(format!(
+                    "Motor Java configurado en {} con G1GC liviano ({cpu_threads} hilos{}).",
+                    resolved.mode.label(),
+                    if selected_has_dh {
+                        ", CPU <= 2 hilos"
+                    } else {
+                        ", sin Distant Horizons"
+                    }
+                )));
+            }
         }
 
         // Sincronización diferencial concurrente y atómica de archivos.
@@ -879,13 +904,16 @@ impl WorkerState {
         }
 
         if has_distant_horizons_mod(enabled_rp_paths.iter().map(String::as_str)) {
-            match disable_gc_warning_in_dh_config(&resolved.game_dir) {
+            let disable_dh_clouds = active_shader.as_ref().is_some_and(Option::is_some);
+            match sync_dh_config(&resolved.game_dir, disable_dh_clouds) {
                 Ok(DistantHorizonsConfigOutcome::Created)
                 | Ok(DistantHorizonsConfigOutcome::Updated) => {
-                    self.emit(WorkerEvent::Log(
+                    let msg = if disable_dh_clouds {
+                        "Distant Horizons configurado (aviso de GC y nubes dobles con shaders desactivados)."
+                    } else {
                         "Distant Horizons configurado (aviso de Garbage Collector en chat desactivado)."
-                            .to_string(),
-                    ));
+                    };
+                    self.emit(WorkerEvent::Log(msg.to_string()));
                 }
                 Ok(DistantHorizonsConfigOutcome::Unchanged) => {}
                 Err(err) => {

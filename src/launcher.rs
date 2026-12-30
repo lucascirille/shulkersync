@@ -20,7 +20,8 @@ use crate::config::LOCKFILE_NAME;
 use crate::fs_util::write_atomic_sync;
 use crate::manifest::{Manifest, ModloaderSpec};
 use crate::memory::{
-    GENERATIONAL_ZGC_MIN_JAVA, RamAllocation, apply_java_args_for_java, apply_prism_jvm_args,
+    GENERATIONAL_ZGC_MIN_JAVA, RamAllocation, apply_java_args_with_gc,
+    apply_prism_jvm_args_with_gc,
 };
 
 pub const PRISM_PACK_FILE: &str = "mmc-pack.json";
@@ -967,6 +968,20 @@ pub fn prepare_launcher_target(
     manifest: &Manifest,
     ram_allocation: Option<RamAllocation>,
 ) -> Result<(), LauncherError> {
+    let use_zgc = manifest.minecraft.required_java >= GENERATIONAL_ZGC_MIN_JAVA;
+    prepare_launcher_target_with_gc(target, manifest, ram_allocation, use_zgc)
+}
+
+/// Variante de [`prepare_launcher_target`] con control explícito de Garbage Collector:
+/// - `use_generational_zgc = true`: activa `-XX:+UseZGC -XX:+ZGenerational` (ideal para Java 21+ con DH y >= 4 hilos).
+/// - `use_generational_zgc = false`: usa G1GC liviano (ideal para CPUs <= 2 hilos como Celeron N4020 o sin DH)
+///   y revierte flags ZGC previos si existían.
+pub fn prepare_launcher_target_with_gc(
+    target: &ResolvedLauncherTarget,
+    manifest: &Manifest,
+    ram_allocation: Option<RamAllocation>,
+    use_generational_zgc: bool,
+) -> Result<(), LauncherError> {
     fs::create_dir_all(&target.game_dir).map_err(|source| LauncherError::Io {
         path: target.game_dir.clone(),
         source,
@@ -977,11 +992,11 @@ pub fn prepare_launcher_target(
 
     match target.mode {
         LauncherMode::PrismInstance => {
-            ensure_prism_instance_cfg(
+            ensure_prism_instance_cfg_with_gc(
                 &target.root_dir,
                 &manifest.server.name,
                 ram_allocation,
-                manifest.minecraft.required_java,
+                use_generational_zgc,
             )?;
             update_prism_mmc_pack_for_modloader(
                 &target.root_dir,
@@ -991,14 +1006,14 @@ pub fn prepare_launcher_target(
         }
         LauncherMode::Standard => {
             let mc_dir = target.mc_dir.as_deref().unwrap_or(&target.root_dir);
-            update_standard_launcher_profile_for_java(
+            update_standard_launcher_profile_with_gc(
                 mc_dir,
                 &manifest.server.slug,
                 &manifest.server.name,
                 &version_id,
                 &target.game_dir,
                 ram_allocation,
-                manifest.minecraft.required_java,
+                use_generational_zgc,
             )?;
         }
         LauncherMode::TLauncher => {
@@ -1018,11 +1033,26 @@ pub fn prepare_launcher_target(
 /// `MinMemAlloc`, `MaxMemAlloc`) when `ram_allocation` is `Some`, as well as Java 21+
 /// Generational ZGC arguments (`OverrideJavaArgs=true`, `JvmArgs`) under `[General]` atomically
 /// (with `.bak` backup when mutating an existing file).
+#[cfg(test)]
 fn ensure_prism_instance_cfg(
     instance_dir: &Path,
     server_name: &str,
     ram_allocation: Option<RamAllocation>,
     required_java: u32,
+) -> Result<(), LauncherError> {
+    ensure_prism_instance_cfg_with_gc(
+        instance_dir,
+        server_name,
+        ram_allocation,
+        required_java >= GENERATIONAL_ZGC_MIN_JAVA,
+    )
+}
+
+fn ensure_prism_instance_cfg_with_gc(
+    instance_dir: &Path,
+    server_name: &str,
+    ram_allocation: Option<RamAllocation>,
+    use_generational_zgc: bool,
 ) -> Result<(), LauncherError> {
     let cfg_path = instance_dir.join(PRISM_INSTANCE_CFG_FILE);
     if !cfg_path.exists() {
@@ -1035,16 +1065,11 @@ fn ensure_prism_instance_cfg(
                 ram.min_mb, ram.max_mb
             ));
         }
-        if let Some(jvm_args) = apply_prism_jvm_args(None, required_java) {
+        if let Some(jvm_args) = apply_prism_jvm_args_with_gc(None, use_generational_zgc) {
             content.push_str(&format!("OverrideJavaArgs=true\nJvmArgs={jvm_args}\n"));
         }
         return write_atomic_sync(&cfg_path, content.as_bytes(), false)
             .map_err(|(path, source)| LauncherError::Io { path, source });
-    }
-
-    let optimize_gc = required_java >= GENERATIONAL_ZGC_MIN_JAVA;
-    if ram_allocation.is_none() && !optimize_gc {
-        return Ok(());
     }
 
     let raw = fs::read_to_string(&cfg_path).map_err(|source| LauncherError::Io {
@@ -1070,11 +1095,15 @@ fn ensure_prism_instance_cfg(
         changed |= upsert_ini_general_key(&mut lines, "MinMemAlloc", &min_str);
         changed |= upsert_ini_general_key(&mut lines, "MaxMemAlloc", &max_str);
     }
-    if optimize_gc {
-        let existing_jvm_args = read_ini_general_key(&lines, "JvmArgs");
-        if let Some(updated_jvm_args) =
-            apply_prism_jvm_args(existing_jvm_args.as_deref(), required_java)
-        {
+
+    let existing_jvm_args = read_ini_general_key(&lines, "JvmArgs");
+    if let Some(updated_jvm_args) =
+        apply_prism_jvm_args_with_gc(existing_jvm_args.as_deref(), use_generational_zgc)
+    {
+        if updated_jvm_args.is_empty() {
+            changed |= upsert_ini_general_key(&mut lines, "OverrideJavaArgs", "false");
+            changed |= upsert_ini_general_key(&mut lines, "JvmArgs", "");
+        } else {
             changed |= upsert_ini_general_key(&mut lines, "OverrideJavaArgs", "true");
             changed |= upsert_ini_general_key(&mut lines, "JvmArgs", &updated_jvm_args);
         }
@@ -1315,6 +1344,27 @@ pub fn update_standard_launcher_profile_for_java(
     ram_allocation: Option<RamAllocation>,
     required_java: u32,
 ) -> Result<PathBuf, LauncherError> {
+    update_standard_launcher_profile_with_gc(
+        mc_dir,
+        server_slug,
+        server_name,
+        last_version_id,
+        game_dir,
+        ram_allocation,
+        required_java >= GENERATIONAL_ZGC_MIN_JAVA,
+    )
+}
+
+/// Variante de [`update_standard_launcher_profile`] con control explícito de política de GC.
+pub fn update_standard_launcher_profile_with_gc(
+    mc_dir: &Path,
+    server_slug: &str,
+    server_name: &str,
+    last_version_id: &str,
+    game_dir: &Path,
+    ram_allocation: Option<RamAllocation>,
+    use_generational_zgc: bool,
+) -> Result<PathBuf, LauncherError> {
     let profiles_path = mc_dir.join(STANDARD_PROFILES_FILE);
     let mut root = if profiles_path.exists() {
         read_json_value(&profiles_path)?
@@ -1366,7 +1416,7 @@ pub fn update_standard_launcher_profile_for_java(
         .or_insert_with(|| Value::String("Furnace".to_string()));
     let existing_args = profile_obj.get("javaArgs").and_then(Value::as_str);
     if let Some(updated_args) =
-        apply_java_args_for_java(existing_args, ram_allocation, required_java)
+        apply_java_args_with_gc(existing_args, ram_allocation, use_generational_zgc)
     {
         profile_obj.insert("javaArgs".to_string(), Value::String(updated_args));
     }

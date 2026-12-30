@@ -409,7 +409,11 @@ impl ManifestFile {
         } else if self.path.starts_with("resourcepacks/") {
             "Resourcepack"
         } else if self.path.starts_with("shaderpacks/") {
-            "Shader"
+            if self.path.to_ascii_lowercase().ends_with(".txt") {
+                "Config"
+            } else {
+                "Shader"
+            }
         } else if self.path.starts_with("config/") {
             "Config"
         } else {
@@ -429,6 +433,13 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
 
+    if file_name.starts_with("complementaryreimagined") && file_name.ends_with(".txt") {
+        return Some((
+            "Preset optimizado de Complementary",
+            "Configuración equilibrada (sombras/nubes/reflejos en Baja-Media, sin FXAA) para jugar fluido con shaders.",
+        ));
+    }
+
     const CATALOG: &[(&str, &str, &str)] = &[
         (
             "sodiumdynamiclightsclienttoml",
@@ -446,6 +457,16 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
             "API de opciones de Sodium requerida por Sodium Dynamic Lights.",
         ),
         (
+            "sodiumextra",
+            "Sodium Extra",
+            "Agrega controles granulares de partículas, niebla y animaciones para ganar FPS en PCs gama baja.",
+        ),
+        (
+            "reesessodiumoptions",
+            "Reese's Sodium Options",
+            "Reorganiza el menú de video de Sodium para que sea más claro y cómodo de navegar.",
+        ),
+        (
             "txnilib",
             "TxniLib",
             "Librería base requerida por Sodium Dynamic Lights.",
@@ -454,6 +475,11 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
             "sodium",
             "Sodium",
             "Optimiza el motor gráfico de Minecraft y aumenta notablemente los FPS.",
+        ),
+        (
+            "entityculling",
+            "Entity Culling",
+            "Evita renderizar entidades y cofres ocultos detrás de paredes; gran mejora de FPS en bases.",
         ),
         (
             "xaerominimap",
@@ -491,6 +517,16 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
             "Paquete de recursos que añade animaciones fluidas y expresivas a los mobs.",
         ),
         (
+            "faallextensions",
+            "Fresh Animations: Extensiones",
+            "Pack oficial con detalles, ojos emisivos, objetos, carcaj, arañas y creepers para Fresh Animations.",
+        ),
+        (
+            "betterlanterns",
+            "Better Lanterns",
+            "Convierte los faroles y cadenas en modelos 3D detallados manteniendo el estilo vanilla.",
+        ),
+        (
             "betterleaves",
             "Motschen's Better Leaves",
             "Hace las copas de los árboles más frondosas y naturales manteniendo el estilo vanilla.",
@@ -511,6 +547,11 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
             "Shader estilo Vanilla+ con iluminación, agua y nubes mejoradas (compatible con Distant Horizons).",
         ),
         (
+            "xaeroswaystonescompatibility",
+            "Xaero's Map x Waystones",
+            "Crea waypoints automáticamente en el minimapa y mapa del mundo al activar un Waystone.",
+        ),
+        (
             "xaerowaystonescompatibility",
             "Xaero's Map x Waystones",
             "Crea waypoints automáticamente en el mapa al descubrir o activar un Waystone.",
@@ -519,6 +560,61 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
             "mousetweaks",
             "Mouse Tweaks",
             "Mejora la gestión del inventario permitiendo arrastrar ítems con clic sostenido.",
+        ),
+        (
+            "betteradvancements",
+            "Better Advancements",
+            "Amplía y ordena la pantalla de logros para explorarla cómodamente.",
+        ),
+        (
+            "betterf3toml",
+            "Configuración limpia de BetterF3",
+            "Deja F3 compacto y colorido (solo FPS, coordenadas, bioma/dimensión y RAM/GPU).",
+        ),
+        (
+            "betterf3",
+            "BetterF3",
+            "Reemplaza la pantalla de depuración F3 por una vista limpia y con colores.",
+        ),
+        (
+            "okzoomer",
+            "OK Zoomer",
+            "Agrega zoom suave estilo OptiFine (tecla X sin conflictos).",
+        ),
+        (
+            "betterthirdperson",
+            "Better Third Person",
+            "Cámara libre 360° en tercera persona (ideal al montar caballos o dragones).",
+        ),
+        (
+            "creativecore",
+            "CreativeCore",
+            "Librería base requerida por AmbientSounds 6.",
+        ),
+        (
+            "presencefootsteps",
+            "Presence Footsteps",
+            "Sonidos de pisadas realistas que cambian según el material del suelo.",
+        ),
+        (
+            "fallingleaves",
+            "Falling Leaves",
+            "Agrega hojas cayendo suavemente de los árboles (se nota incluso sin shaders).",
+        ),
+        (
+            "subtleeffects",
+            "Subtle Effects",
+            "Partículas ambientales sutiles en antorchas, agua, fuego y golpes.",
+        ),
+        (
+            "notenoughanimations",
+            "Not Enough Animations",
+            "Añade animaciones en tercera persona al comer, remar, usar mapas y escaleras.",
+        ),
+        (
+            "skinlayers3d",
+            "3D Skin Layers",
+            "Convierte la segunda capa de las skins de jugadores en relieve 3D real.",
         ),
         (
             "makeupultrafast",
@@ -558,12 +654,12 @@ fn known_optional_metadata(rel_path: &str) -> Option<(&'static str, &'static str
         (
             "soundphysics",
             "Sound Physics Remastered",
-            "Agrega reverberación y acústica realista en cuevas y espacios cerrados.",
+            "Agrega eco realista en cuevas y acústica integrada con Simple Voice Chat.",
         ),
         (
             "ambientsounds",
-            "AmbientSounds",
-            "Añade sonidos ambientales inmersivos según el bioma y el clima.",
+            "AmbientSounds 6",
+            "Añade sonidos ambientales inmersivos según el bioma, clima y dimensión.",
         ),
         (
             "zoomify",

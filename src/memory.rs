@@ -21,11 +21,36 @@ const OS_HEADROOM_MB: u64 = 2048;
 /// Flags G1GC base para Java <= 17 en el Launcher Oficial (sin `-Xms` ni `-Xmx`).
 pub const STANDARD_G1GC_TAIL_ARGS: &str = "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M";
 
-/// Flags Generational ZGC recomendados para Java 21+ (reduce tirones de FPS con Distant Horizons).
+/// Flags Generational ZGC recomendados para Java 21+ con Distant Horizons en CPUs de >= 4 hilos.
 pub const JAVA21_ZGC_TAIL_ARGS: &str = "-XX:+UseZGC -XX:+ZGenerational";
 
-/// Versión mínima de Java a partir de la cual se activa Generational ZGC.
+/// Versión mínima de Java a partir de la cual se permite activar Generational ZGC.
 pub const GENERATIONAL_ZGC_MIN_JAVA: u32 = 21;
+
+/// Cantidad mínima de hilos lógicos de CPU para activar Generational ZGC.
+/// En procesadores de <= 2 hilos (ej. Celeron N4020), G1GC rinde mejor porque no compite por los 2 núcleos.
+pub const ZGC_MIN_CPU_THREADS: usize = 4;
+
+/// Detecta la cantidad de hilos lógicos del CPU actual (fallback conservador: 4).
+#[must_use]
+pub fn detect_cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+}
+
+/// Determina si conviene activar Generational ZGC en el cliente:
+/// solo con Java 21+, Distant Horizons instalado y CPU de al menos 4 hilos lógicos.
+#[must_use]
+pub const fn should_use_generational_zgc(
+    required_java: u32,
+    cpu_threads: usize,
+    has_distant_horizons: bool,
+) -> bool {
+    required_java >= GENERATIONAL_ZGC_MIN_JAVA
+        && has_distant_horizons
+        && cpu_threads >= ZGC_MIN_CPU_THREADS
+}
 
 /// Asignación de memoria JVM en MiB (`min_mb` = `-Xms`, `max_mb` = `-Xmx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,26 +204,87 @@ pub fn apply_ram_to_java_args(existing: Option<&str>, ram: RamAllocation) -> Str
     }
 }
 
-/// Construye `javaArgs` para el Launcher Oficial considerando la versión requerida de Java:
-/// - Para Java 21+ activa **Generational ZGC** (`-XX:+UseZGC -XX:+ZGenerational`), limpiando
-///   flags G1GC previos/conflictivos y preservando cualquier otro flag personalizado (`-D...`, etc.).
-/// - Para Java < 21 conserva el comportamiento clásico basado en G1GC.
-/// - Cuando `ram` es `None`, preserva los `-Xms`/`-Xmx` existentes (o usa `-Xmx2G` por defecto si no había).
+/// Identifica flags específicos de ZGC (para poder revertir limpiamente a G1GC cuando se cambia
+/// a perfil `Más FPS` o en CPUs de <= 2 hilos).
+#[must_use]
+fn is_zgc_flag(token: &str) -> bool {
+    matches!(
+        token,
+        "-XX:+UseZGC" | "-XX:-UseZGC" | "-XX:+ZGenerational" | "-XX:-ZGenerational"
+    )
+}
+
+/// Construye `javaArgs` para el Launcher Oficial considerando la versión requerida de Java
+/// (compatibilidad hacia atrás: activa ZGC para Java 21+ si no se especifica política explícita).
 #[must_use]
 pub fn apply_java_args_for_java(
     existing: Option<&str>,
     ram: Option<RamAllocation>,
     required_java: u32,
 ) -> Option<String> {
-    if required_java < GENERATIONAL_ZGC_MIN_JAVA {
-        return ram.map(|r| apply_ram_to_java_args(existing, r));
-    }
+    apply_java_args_with_gc(
+        existing,
+        ram,
+        required_java >= GENERATIONAL_ZGC_MIN_JAVA,
+    )
+}
 
+/// Construye `javaArgs` para el Launcher Oficial según política explícita de Garbage Collector:
+/// - `use_generational_zgc = true`: activa **Generational ZGC** (`-XX:+UseZGC -XX:+ZGenerational`),
+///   limpiando flags G1GC previos/conflictivos y preservando flags personalizados (`-D...`, etc.).
+/// - `use_generational_zgc = false`: usa **G1GC liviano** (ideal para CPUs <= 2 hilos o sin DH),
+///   revirtiendo flags ZGC previos si el jugador venía de perfil `Ultra`.
+#[must_use]
+pub fn apply_java_args_with_gc(
+    existing: Option<&str>,
+    ram: Option<RamAllocation>,
+    use_generational_zgc: bool,
+) -> Option<String> {
     let existing_tokens: Vec<&str> = existing
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.split_whitespace().collect())
         .unwrap_or_default();
+
+    if !use_generational_zgc {
+        let had_zgc = existing_tokens.iter().any(|tok| is_zgc_flag(tok));
+        if ram.is_none() && !had_zgc {
+            return None;
+        }
+        if !had_zgc {
+            return ram.map(|r| apply_ram_to_java_args(existing, r));
+        }
+        // Revertir ZGC -> G1GC liviano preservando -Xms/-Xmx y flags personalizados (-D...)
+        let mut result: Vec<String> = Vec::new();
+        match ram {
+            Some(r) => {
+                result.push(format!("-Xms{}", format_jvm_arg_size(r.min_mb)));
+                result.push(format!("-Xmx{}", format_jvm_arg_size(r.max_mb)));
+            }
+            None => {
+                let mut has_xmx = false;
+                for &tok in &existing_tokens {
+                    if tok.starts_with("-Xms") || tok.starts_with("-Xmx") {
+                        if tok.starts_with("-Xmx") {
+                            has_xmx = true;
+                        }
+                        result.push(tok.to_string());
+                    }
+                }
+                if !has_xmx {
+                    result.push("-Xmx2G".to_string());
+                }
+            }
+        }
+        for &tok in &existing_tokens {
+            if tok.starts_with("-Xms") || tok.starts_with("-Xmx") || is_conflicting_gc_flag(tok) {
+                continue;
+            }
+            result.push(tok.to_string());
+        }
+        result.extend(STANDARD_G1GC_TAIL_ARGS.split_whitespace().map(str::to_string));
+        return Some(result.join(" "));
+    }
 
     let mut result: Vec<String> = Vec::new();
     match ram {
@@ -233,22 +319,40 @@ pub fn apply_java_args_for_java(
     Some(result.join(" "))
 }
 
-/// Construye `JvmArgs` para una instancia de Prism Launcher / MultiMC (sin `-Xms`/`-Xmx`,
-/// ya que Prism gestiona la memoria aparte en `MinMemAlloc`/`MaxMemAlloc`).
-///
-/// Para Java 21+ garantiza `-XX:+UseZGC -XX:+ZGenerational`, limpiando flags GC conflictivos
-/// y preservando cualquier otro argumento personalizado del usuario. Para Java < 21 devuelve `None`.
+/// Construye `JvmArgs` para una instancia de Prism Launcher / MultiMC según versión de Java.
 #[must_use]
 pub fn apply_prism_jvm_args(existing: Option<&str>, required_java: u32) -> Option<String> {
-    if required_java < GENERATIONAL_ZGC_MIN_JAVA {
-        return None;
-    }
+    apply_prism_jvm_args_with_gc(existing, required_java >= GENERATIONAL_ZGC_MIN_JAVA)
+}
 
-    let mut result: Vec<String> = existing
+/// Construye `JvmArgs` para una instancia de Prism Launcher / MultiMC según política de GC:
+/// - `use_generational_zgc = true`: garantiza `-XX:+UseZGC -XX:+ZGenerational`, limpiando flags GC conflictivos.
+/// - `use_generational_zgc = false`: si había flags ZGC previos, los limpia (devolviendo `Some(cleaned)`)
+///   para revertir a los defaults G1GC del launcher; si no había ZGC, devuelve `None` (no toca el archivo).
+#[must_use]
+pub fn apply_prism_jvm_args_with_gc(
+    existing: Option<&str>,
+    use_generational_zgc: bool,
+) -> Option<String> {
+    let tokens: Vec<&str> = existing
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect())
+        .unwrap_or_default();
+
+    if !use_generational_zgc {
+        if !tokens.iter().any(|tok| is_zgc_flag(tok)) {
+            return None;
+        }
+        let cleaned: Vec<&str> = tokens
+            .into_iter()
+            .filter(|tok| !is_zgc_flag(tok))
+            .collect();
+        return Some(cleaned.join(" "));
+    }
+
+    let mut result: Vec<String> = tokens
         .into_iter()
-        .flat_map(str::split_whitespace)
         .filter(|tok| !is_conflicting_gc_flag(tok))
         .map(str::to_string)
         .collect();
@@ -378,5 +482,44 @@ mod tests {
             apply_prism_jvm_args(Some("-XX:+UseZGC -XX:+ZGenerational -Dfoo=1"), 21).as_deref(),
             Some("-Dfoo=1 -XX:+UseZGC -XX:+ZGenerational")
         );
+    }
+
+    #[test]
+    fn selects_gc_policy_by_cpu_threads_and_distant_horizons_and_reverts_cleanly() {
+        // Celeron N4020 (2 hilos): siempre G1GC incluso con Java 21 y DH
+        assert!(!should_use_generational_zgc(21, 2, true));
+        // CPU >= 4 hilos sin Distant Horizons (perfil Más FPS / Más realismo): G1GC liviano
+        assert!(!should_use_generational_zgc(21, 8, false));
+        // CPU >= 4 hilos con Distant Horizons y Java 21: Generational ZGC
+        assert!(should_use_generational_zgc(21, 4, true));
+        assert!(should_use_generational_zgc(21, 8, true));
+        // Java 17: nunca ZGenerational
+        assert!(!should_use_generational_zgc(17, 8, true));
+
+        // Revertir Standard Launcher de ZGC a G1GC preservando flags personalizados
+        let reverted_std = apply_java_args_with_gc(
+            Some("-Xms2G -Xmx4G -Dlang=es -XX:+UseZGC -XX:+ZGenerational"),
+            Some(RamAllocation::new(2048, 4096)),
+            false,
+        )
+        .unwrap_or_default();
+        assert!(reverted_std.starts_with("-Xms2G -Xmx4G -Dlang=es "));
+        assert!(reverted_std.contains("-XX:+UseG1GC"));
+        assert!(!reverted_std.contains("ZGC"));
+
+        // Revertir Prism de ZGC a vacío o flags custom
+        assert_eq!(
+            apply_prism_jvm_args_with_gc(Some("-XX:+UseZGC -XX:+ZGenerational"), false).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            apply_prism_jvm_args_with_gc(
+                Some("-Dfoo=bar -XX:+UseZGC -XX:+ZGenerational"),
+                false
+            )
+            .as_deref(),
+            Some("-Dfoo=bar")
+        );
+        assert_eq!(apply_prism_jvm_args_with_gc(Some("-Dfoo=bar"), false), None);
     }
 }

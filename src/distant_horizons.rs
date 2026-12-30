@@ -1,5 +1,9 @@
-//! Ajuste quirúrgico de `config/DistantHorizons.toml` para desactivar el aviso de chat
-//! `showGarbageCollectorWarning` sin alterar ninguna otra preferencia de Distant Horizons.
+//! Ajuste quirúrgico de `config/DistantHorizons.toml` para:
+//! - Desactivar el aviso de chat `showGarbageCollectorWarning`.
+//! - Desactivar las nubes propias de Distant Horizons (`enableCloudRendering = false`) cuando
+//!   hay un shader activo en Iris, evitando nubes dobles y ahorrando GPU.
+//!
+//! Preserva cualquier otra preferencia, comentario o indentación existente del jugador.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +17,8 @@ use crate::fs_util::write_atomic_sync;
 const DH_CONFIG_SCHEMA_VERSION: u32 = 6;
 const WARNING_SECTION_HEADER: &str = "[common.logging.warning]";
 const GC_WARNING_KEY: &str = "showGarbageCollectorWarning";
+const GENERIC_RENDERING_SECTION_HEADER: &str = "[client.advanced.graphics.genericRendering]";
+const CLOUD_RENDERING_KEY: &str = "enableCloudRendering";
 
 #[derive(Debug, Error)]
 pub enum DistantHorizonsConfigError {
@@ -26,11 +32,11 @@ pub enum DistantHorizonsConfigError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistantHorizonsConfigOutcome {
-    /// `config/DistantHorizons.toml` no existía y se creó con la sección mínima para silenciar el aviso de GC.
+    /// `config/DistantHorizons.toml` no existía y se creó con los ajustes mínimos requeridos.
     Created,
     /// `config/DistantHorizons.toml` existente fue actualizado (conservando todos los demás ajustes y comentarios).
     Updated,
-    /// `showGarbageCollectorWarning` ya estaba en `false`.
+    /// `config/DistantHorizons.toml` ya tenía todos los ajustes deseados.
     Unchanged,
 }
 
@@ -48,6 +54,17 @@ pub fn has_distant_horizons_mod<'a>(paths: impl IntoIterator<Item = &'a str>) ->
 pub fn disable_gc_warning_in_dh_config(
     game_dir: &Path,
 ) -> Result<DistantHorizonsConfigOutcome, DistantHorizonsConfigError> {
+    sync_dh_config(game_dir, false)
+}
+
+/// Sincroniza quirúrgicamente `config/DistantHorizons.toml`:
+/// - Siempre garantiza `showGarbageCollectorWarning = false`.
+/// - Si `disable_clouds` es `true` (shader activo en Iris), también garantiza `enableCloudRendering = false`
+///   para evitar nubes duplicadas entre el shaderpack y Distant Horizons.
+pub fn sync_dh_config(
+    game_dir: &Path,
+    disable_clouds: bool,
+) -> Result<DistantHorizonsConfigOutcome, DistantHorizonsConfigError> {
     let config_dir = game_dir.join("config");
     let dh_path = config_dir.join("DistantHorizons.toml");
 
@@ -56,9 +73,14 @@ pub fn disable_gc_warning_in_dh_config(
             path: config_dir.clone(),
             source,
         })?;
-        let minimal = format!(
+        let mut minimal = format!(
             "_version = {DH_CONFIG_SCHEMA_VERSION}\n\n{WARNING_SECTION_HEADER}\n\t{GC_WARNING_KEY} = false\n"
         );
+        if disable_clouds {
+            minimal.push_str(&format!(
+                "\n{GENERIC_RENDERING_SECTION_HEADER}\n\t{CLOUD_RENDERING_KEY} = false\n"
+            ));
+        }
         write_atomic_sync(&dh_path, minimal.as_bytes(), false)
             .map_err(|(path, source)| DistantHorizonsConfigError::Io { path, source })?;
         return Ok(DistantHorizonsConfigOutcome::Created);
@@ -79,53 +101,19 @@ pub fn disable_gc_warning_in_dh_config(
         lines.pop();
     }
 
-    let mut found_key = false;
-    let mut changed = false;
-
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(GC_WARNING_KEY) {
-            let after_key = rest.trim_start();
-            if let Some(val_part) = after_key.strip_prefix('=') {
-                found_key = true;
-                let current_val = val_part.split('#').next().unwrap_or("").trim();
-                if current_val != "false" {
-                    let indent_len = line.len() - trimmed.len();
-                    let indent = &line[..indent_len];
-                    *line = format!("{indent}{GC_WARNING_KEY} = false");
-                    changed = true;
-                }
-                break;
-            }
-        }
-    }
-
-    if !found_key {
-        if let Some(section_idx) = lines
-            .iter()
-            .position(|l| l.trim().eq_ignore_ascii_case(WARNING_SECTION_HEADER))
-        {
-            let next_section = lines[section_idx + 1..]
-                .iter()
-                .position(|l| {
-                    let t = l.trim();
-                    t.starts_with('[') && t.ends_with(']')
-                })
-                .map_or(lines.len(), |rel| section_idx + 1 + rel);
-            let indent_len = lines[section_idx].len() - lines[section_idx].trim_start().len();
-            let base_indent = &lines[section_idx][..indent_len];
-            lines.insert(
-                next_section,
-                format!("{base_indent}\t{GC_WARNING_KEY} = false"),
-            );
-        } else {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push(WARNING_SECTION_HEADER.to_string());
-            lines.push(format!("\t{GC_WARNING_KEY} = false"));
-        }
-        changed = true;
+    let mut changed = upsert_toml_bool_key(
+        &mut lines,
+        WARNING_SECTION_HEADER,
+        GC_WARNING_KEY,
+        false,
+    );
+    if disable_clouds {
+        changed |= upsert_toml_bool_key(
+            &mut lines,
+            GENERIC_RENDERING_SECTION_HEADER,
+            CLOUD_RENDERING_KEY,
+            false,
+        );
     }
 
     if !changed {
@@ -141,6 +129,59 @@ pub fn disable_gc_warning_in_dh_config(
         .map_err(|(path, source)| DistantHorizonsConfigError::Io { path, source })?;
 
     Ok(DistantHorizonsConfigOutcome::Updated)
+}
+
+/// Actualiza o inserta una clave booleana dentro de una sección TOML preservando indentación y comentarios.
+fn upsert_toml_bool_key(
+    lines: &mut Vec<String>,
+    section_header: &str,
+    key: &str,
+    desired_value: bool,
+) -> bool {
+    let desired_str = if desired_value { "true" } else { "false" };
+
+    for line in lines.iter_mut() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            let after_key = rest.trim_start();
+            if let Some(val_part) = after_key.strip_prefix('=') {
+                let current_val = val_part.split('#').next().unwrap_or("").trim();
+                if current_val != desired_str {
+                    let indent_len = line.len() - trimmed.len();
+                    let indent = &line[..indent_len];
+                    *line = format!("{indent}{key} = {desired_str}");
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+
+    if let Some(section_idx) = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case(section_header))
+    {
+        let next_section = lines[section_idx + 1..]
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .map_or(lines.len(), |rel| section_idx + 1 + rel);
+        let indent_len = lines[section_idx].len() - lines[section_idx].trim_start().len();
+        let base_indent = &lines[section_idx][..indent_len];
+        lines.insert(
+            next_section,
+            format!("{base_indent}\t{key} = {desired_str}"),
+        );
+    } else {
+        if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push(section_header.to_string());
+        lines.push(format!("\t{key} = {desired_str}"));
+    }
+    true
 }
 
 #[cfg(test)]
@@ -174,19 +215,33 @@ mod tests {
         assert!(created.contains("_version = 6"));
         assert!(created.contains("[common.logging.warning]"));
         assert!(created.contains("showGarbageCollectorWarning = false"));
+        assert!(!created.contains("enableCloudRendering"));
 
-        // Idempotencia
+        // Idempotencia sin shaders
         assert_eq!(
             disable_gc_warning_in_dh_config(dir.path())?,
             DistantHorizonsConfigOutcome::Unchanged
         );
 
+        // Con shaders activos añade enableCloudRendering = false
+        assert_eq!(
+            sync_dh_config(dir.path(), true)?,
+            DistantHorizonsConfigOutcome::Updated
+        );
+        let with_clouds_off = fs::read_to_string(&dh_path)?;
+        assert!(with_clouds_off.contains("[client.advanced.graphics.genericRendering]"));
+        assert!(with_clouds_off.contains("enableCloudRendering = false"));
+        assert_eq!(
+            sync_dh_config(dir.path(), true)?,
+            DistantHorizonsConfigOutcome::Unchanged
+        );
+
         // Actualiza archivo existente preservando comentarios, CRLF y ajustes de renderizado
-        let existing = "_version = 6\r\n\r\n[client.graphics.quality]\r\n\tlodChunkRenderDistanceRadius = 256\r\n\r\n\t\t[common.logging.warning]\r\n\t\t\t# Keep comment\r\n\t\t\tshowGarbageCollectorWarning = true\r\n\t\t\tlogGarbageCollectorWarning = true\r\n";
+        let existing = "_version = 6\r\n\r\n[client.graphics.quality]\r\n\tlodChunkRenderDistanceRadius = 256\r\n\r\n\t\t[common.logging.warning]\r\n\t\t\t# Keep comment\r\n\t\t\tshowGarbageCollectorWarning = true\r\n\t\t\tlogGarbageCollectorWarning = true\r\n\r\n\t\t\t[client.advanced.graphics.genericRendering]\r\n\t\t\t\tenableCloudRendering = true\r\n";
         fs::write(&dh_path, existing)?;
 
         assert_eq!(
-            disable_gc_warning_in_dh_config(dir.path())?,
+            sync_dh_config(dir.path(), true)?,
             DistantHorizonsConfigOutcome::Updated
         );
         let updated = fs::read_to_string(&dh_path)?;
@@ -194,6 +249,7 @@ mod tests {
         assert!(updated.contains("\t\t\t# Keep comment\r\n"));
         assert!(updated.contains("\t\t\tshowGarbageCollectorWarning = false\r\n"));
         assert!(updated.contains("\t\t\tlogGarbageCollectorWarning = true\r\n"));
+        assert!(updated.contains("\t\t\t\tenableCloudRendering = false\r\n"));
         assert!(dir.path().join("config/DistantHorizons.toml.bak").is_file());
 
         // Si la sección existe pero falta la clave, la inserta dentro de la sección

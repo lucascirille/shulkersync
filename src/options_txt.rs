@@ -109,6 +109,79 @@ pub fn resource_pack_id_from_path(rel_path: &str) -> Option<String> {
 ///   (appending newly enabled packs at the end for higher priority, removing disabled ShulkerSync
 ///   packs), preserves line endings and all other settings, and writes atomically via `.tmp` + `rename`.
 /// - If the existing `resourcePacks:` value is invalid JSON, returns an error without modifying the file.
+fn is_base_texture_overhaul_pack(pack_id: &str) -> bool {
+    let lower = pack_id.to_ascii_lowercase();
+    lower.contains("vanilla experience") || lower.contains("vanillaexperience")
+}
+
+fn is_focused_visual_addon_pack(pack_id: &str) -> bool {
+    let lower = pack_id.to_ascii_lowercase();
+    lower.contains("freshanimations")
+        || lower.starts_with("file/fa+")
+        || lower.contains("better+lanterns")
+        || lower.contains("betterlanterns")
+        || lower.contains("better-leaves")
+        || lower.contains("betterleaves")
+}
+
+fn is_fresh_animations_extension_pack(pack_id: &str) -> bool {
+    let lower = pack_id.to_ascii_lowercase();
+    lower.starts_with("file/fa+") || lower.contains("freshanimations") && lower.contains("extension")
+}
+
+/// Ensures resource packs sit in proper layering order inside Minecraft's `resourcePacks:[...]`
+/// array (where later entries have HIGHER priority):
+/// 1. Base texture overhauls (e.g. `Vanilla Experience+`) sit BEFORE focused add-ons (`Better Lanterns`,
+///    `Better Leaves`, `FreshAnimations`, `FA+All_Extensions`) so 3D models & mob animations win.
+/// 2. FreshAnimations extensions (`FA+...`) sit AFTER base `FreshAnimations`.
+fn ensure_extension_pack_order(packs: &mut Vec<String>) {
+    // 1. Place base texture overhauls before the first focused add-on pack if they appear after one.
+    if let Some(first_addon_idx) = packs.iter().position(|p| is_focused_visual_addon_pack(p)) {
+        let mut misplaced_bases = Vec::new();
+        let mut idx = first_addon_idx + 1;
+        while idx < packs.len() {
+            if is_base_texture_overhaul_pack(&packs[idx]) {
+                misplaced_bases.push(packs.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if !misplaced_bases.is_empty() {
+            packs.splice(first_addon_idx..first_addon_idx, misplaced_bases);
+        }
+    }
+
+    // 2. Place FreshAnimations extension packs after base FreshAnimations.
+    let last_base_fa = packs.iter().rposition(|pack| {
+        let lower = pack.to_ascii_lowercase();
+        lower.contains("freshanimations") && !is_fresh_animations_extension_pack(pack)
+    });
+    let Some(base_idx) = last_base_fa else {
+        return;
+    };
+
+    let mut misplaced = Vec::new();
+    let mut idx = 0;
+    while idx < base_idx - misplaced.len() {
+        if is_fresh_animations_extension_pack(&packs[idx]) {
+            misplaced.push(packs.remove(idx));
+        } else {
+            idx += 1;
+        }
+    }
+    if !misplaced.is_empty() {
+        let insert_at = packs
+            .iter()
+            .rposition(|pack| {
+                let lower = pack.to_ascii_lowercase();
+                lower.contains("freshanimations") && !is_fresh_animations_extension_pack(pack)
+            })
+            .map(|pos| pos + 1)
+            .unwrap_or(packs.len());
+        packs.splice(insert_at..insert_at, misplaced);
+    }
+}
+
 pub fn sync_resource_packs_in_options_txt(
     game_dir: &Path,
     minecraft_version: &str,
@@ -116,11 +189,12 @@ pub fn sync_resource_packs_in_options_txt(
     removed_paths: &[String],
 ) -> Result<OptionsTxtOutcome, OptionsTxtError> {
     let data_version = minecraft_options_data_version(minecraft_version);
-    let enabled_ids: Vec<String> = dedup_ordered(
+    let mut enabled_ids: Vec<String> = dedup_ordered(
         enabled_paths
             .iter()
             .filter_map(|p| resource_pack_id_from_path(p)),
     );
+    ensure_extension_pack_order(&mut enabled_ids);
     let enabled_set: HashSet<&str> = enabled_ids.iter().map(String::as_str).collect();
     let removed_set: HashSet<String> = removed_paths
         .iter()
@@ -202,6 +276,7 @@ pub fn sync_resource_packs_in_options_txt(
                 added.push(id.clone());
             }
         }
+        ensure_extension_pack_order(&mut packs);
 
         if packs == original_packs && !added_version {
             return Ok(OptionsTxtOutcome::Unchanged);
@@ -511,6 +586,30 @@ mod tests {
         assert_eq!(
             sync_resource_packs_in_options_txt(dir.path(), "1.21.1", &enabled, &[])?,
             OptionsTxtOutcome::Unchanged
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn orders_fresh_animations_extensions_after_base_pack_for_higher_priority()
+    -> Result<(), OptionsTxtError> {
+        let dir = tempdir().expect("tempdir");
+        // Alphabetical order from manifest.json puts Better Lanterns & FA+All_Extensions BEFORE
+        // FreshAnimations, and `§6§lVanilla Experience+§0.zip` LAST (because `§` > `Z`).
+        let enabled = vec![
+            "resourcepacks/Better+Lanterns+v1.2(mc-1.21).zip".to_string(),
+            "resourcepacks/Better-Leaves-9.6.zip".to_string(),
+            "resourcepacks/FA+All_Extensions-v1.10.3.zip".to_string(),
+            "resourcepacks/FreshAnimations_v1.11.3_1.20+.zip".to_string(),
+            "resourcepacks/§6§lVanilla Experience+§0.zip".to_string(),
+        ];
+
+        sync_resource_packs_in_options_txt(dir.path(), "1.21.1", &enabled, &[])?;
+
+        let content = fs::read_to_string(dir.path().join(OPTIONS_TXT_FILE_NAME)).expect("read");
+        assert_eq!(
+            content,
+            "version:3955\nresourcePacks:[\"vanilla\",\"file/§6§lVanilla Experience+§0.zip\",\"file/Better+Lanterns+v1.2(mc-1.21).zip\",\"file/Better-Leaves-9.6.zip\",\"file/FreshAnimations_v1.11.3_1.20+.zip\",\"file/FA+All_Extensions-v1.10.3.zip\"]\n"
         );
         Ok(())
     }
