@@ -3,7 +3,7 @@
 //! Activa los resourcepacks gestionados por ShulkerSync y retira los desactivados sin modificar
 //! ninguna otra preferencia del jugador ni packs propios, creando backup `.bak` antes de escribir.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -421,12 +421,151 @@ pub struct KeybindConflict {
     pub colliding_actions: Vec<String>,
 }
 
+/// Contexto de activación de una tecla dentro de Minecraft (espeja el modelo de `shulkersync-manifest-gen`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum KeyContext {
+    World,
+    Gui,
+    Mount(String),
+    Universal,
+}
+
+impl KeyContext {
+    fn parse(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "gui" || lower == "inventory" {
+            Self::Gui
+        } else if lower == "universal" {
+            Self::Universal
+        } else if let Some(kind) = lower.strip_prefix("mount:") {
+            let clean = kind.trim();
+            if clean.is_empty() {
+                Self::Mount("generic".to_string())
+            } else {
+                Self::Mount(clean.to_string())
+            }
+        } else {
+            Self::World
+        }
+    }
+}
+
+/// Determina si dos contextos de teclas colisionan en juego real:
+/// - `Universal` colisiona con todo.
+/// - `Gui` solo colisiona con `Gui` y `Universal` (no con `World` ni `Mount`).
+/// - `Mount(a)` y `Mount(b)` NO colisionan si `a != b` (no podés montar caballo y dragón a la vez),
+///   pero sí colisionan con `World` (salvo acciones vanilla de movimiento/mano reutilizadas al montar).
+fn contexts_conflict(a: &KeyContext, b: &KeyContext) -> bool {
+    match (a, b) {
+        (KeyContext::Universal, _) | (_, KeyContext::Universal) => true,
+        (KeyContext::Gui, KeyContext::Gui) => true,
+        (KeyContext::Gui, _) | (_, KeyContext::Gui) => false,
+        (KeyContext::Mount(x), KeyContext::Mount(y)) => x == y,
+        (KeyContext::World, _) | (_, KeyContext::World) => true,
+    }
+}
+
+/// Acciones vanilla de movimiento/uso a pie que las monturas reutilizan legítimamente
+/// (ej. `Space` para volar hacia arriba o `Shift` para descender).
+fn is_vanilla_reusable_by_mount(options_key: &str) -> bool {
+    matches!(
+        options_key,
+        "key_key.forward"
+            | "key_key.back"
+            | "key_key.left"
+            | "key_key.right"
+            | "key_key.jump"
+            | "key_key.sneak"
+            | "key_key.sprint"
+            | "key_key.swapOffhand"
+            | "key_key.attack"
+            | "key_key.use"
+            | "key_key.pickItem"
+    )
+}
+
+/// Fallback determinista cuando `manifest.keybind_contexts` no trae una tecla (ej. manifiestos viejos
+/// o mods instalados manualmente por el jugador).
+fn infer_keybind_context(options_key: &str, label: &str, group: &str) -> KeyContext {
+    if matches!(
+        options_key,
+        "key_key.screenshot" | "key_key.fullscreen" | "key_key.hideGui"
+    ) {
+        return KeyContext::Universal;
+    }
+
+    let combined = format!(
+        "{} {} {}",
+        options_key.to_ascii_lowercase(),
+        label.to_ascii_lowercase(),
+        group.to_ascii_lowercase()
+    );
+
+    if combined.contains("jei")
+        || combined.contains("tooltip")
+        || combined.contains("sophisticatedcore")
+        || combined.contains("transfer_to_")
+        || combined.contains("trashslot")
+        || combined.contains("mousetweaks")
+        || combined.contains(".sort")
+        || combined.contains("recipe")
+        || combined.contains("bookmark")
+        || combined.contains("cheat")
+    {
+        return KeyContext::Gui;
+    }
+
+    if combined.contains("horse") || combined.contains("swem") {
+        return KeyContext::Mount("horse".to_string());
+    }
+    if combined.contains("dragon") || combined.contains("iceandfire") {
+        return KeyContext::Mount("dragon".to_string());
+    }
+    if combined.contains("smallships")
+        || combined.contains("ship_sail")
+        || combined.contains("cannon_barrel")
+    {
+        return KeyContext::Mount("ship".to_string());
+    }
+
+    KeyContext::World
+}
+
+fn resolve_key_context(
+    options_key: &str,
+    explicit_ctx: &str,
+    label: &str,
+    group: &str,
+    known_contexts: &BTreeMap<String, String>,
+) -> KeyContext {
+    let trimmed = explicit_ctx.trim();
+    if !trimmed.is_empty() {
+        return KeyContext::parse(trimmed);
+    }
+    if let Some(ctx) = known_contexts.get(options_key) {
+        return KeyContext::parse(ctx);
+    }
+    infer_keybind_context(options_key, label, group)
+}
+
 /// Analiza `<game_dir>/options.txt` (solo lectura) para informar al jugador qué teclas
-/// personalizadas se sobrescribirían o chocarían antes de confirmar "Aplicar recomendadas".
+/// personalizadas se sobrescribirían o chocarían en un contexto incompatible antes de aplicar.
 #[must_use]
 pub fn preview_keybind_conflicts(
     game_dir: &Path,
     keybinds: &[RecommendedKeybind],
+) -> Vec<KeybindConflict> {
+    preview_keybind_conflicts_with_contexts(game_dir, keybinds, &BTreeMap::new())
+}
+
+/// Variante sensible al contexto de [`preview_keybind_conflicts`]: usa `known_contexts` publicado
+/// en `manifest.json` (con fallback a heurísticas deterministas) para no reportar falsos positivos
+/// entre ámbitos incompatibles (ej. `world` vs `gui` o `mount:horse` vs `mount:dragon`).
+#[must_use]
+pub fn preview_keybind_conflicts_with_contexts(
+    game_dir: &Path,
+    keybinds: &[RecommendedKeybind],
+    known_contexts: &BTreeMap<String, String>,
 ) -> Vec<KeybindConflict> {
     if keybinds.is_empty() {
         return Vec::new();
@@ -463,13 +602,33 @@ pub fn preview_keybind_conflicts(
             .get(&kb.key)
             .map(|cur| format_minecraft_key_code(cur));
 
+        let kb_ctx = resolve_key_context(
+            &kb.key,
+            &kb.context,
+            &kb.label,
+            &kb.group,
+            known_contexts,
+        );
+
         let mut colliding_actions: Vec<String> = Vec::new();
         if target_val != "key.keyboard.unknown" && !target_val.is_empty() {
             for (other_key, other_val) in &existing {
-                if other_key != &kb.key
-                    && !recommended_keys.contains(other_key.as_str())
-                    && other_val == target_val
+                if other_key == &kb.key
+                    || recommended_keys.contains(other_key.as_str())
+                    || other_val != target_val
                 {
+                    continue;
+                }
+                if matches!(kb_ctx, KeyContext::Mount(_)) && is_vanilla_reusable_by_mount(other_key)
+                {
+                    continue;
+                }
+                let other_ctx = resolve_key_context(other_key, "", "", "", known_contexts);
+                if matches!(other_ctx, KeyContext::Mount(_)) && is_vanilla_reusable_by_mount(&kb.key)
+                {
+                    continue;
+                }
+                if contexts_conflict(&kb_ctx, &other_ctx) {
                     colliding_actions.push(friendly_key_action_name(other_key));
                 }
             }
@@ -814,6 +973,110 @@ mod tests {
         apply_keybinds_in_options_txt(dir.path(), "1.21.1", &recommended)?;
         let after_apply = preview_keybind_conflicts(dir.path(), &recommended);
         assert!(after_apply.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_keybind_conflicts_ignores_disjoint_contexts_and_flags_real_collisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("options.txt"),
+            concat!(
+                "version:3955\n",
+                "key_key.sophisticatedcore.transfer_to_storage:key.keyboard.left.bracket\n",
+                "key_key.dragon_change_view:key.keyboard.f7\n",
+                "key_key.swem.horse.toggle_flight:key.keyboard.j\n",
+                "key_key.custom.mech_boost:key.keyboard.g\n",
+                "key_key.jump:key.keyboard.space\n",
+                "key_key.screenshot:key.keyboard.f2\n",
+            ),
+        )?;
+
+        let recommended = vec![
+            // World vs GUI (`[`): NO real conflict -> must NOT appear in conflicts at all!
+            RecommendedKeybind {
+                key: "key_key.recruits.team_screen_key".to_string(),
+                value: "key.keyboard.left.bracket".to_string(),
+                label: "Facciones de reclutas".to_string(),
+                group: "Villager Recruits".to_string(),
+                context: "world".to_string(),
+            },
+            // mount:horse vs mount:dragon (`F7`): NO collision, only informs `J -> F7` change!
+            RecommendedKeybind {
+                key: "key_key.swem.horse.toggle_flight".to_string(),
+                value: "key.keyboard.f7".to_string(),
+                label: "Toggle Flight".to_string(),
+                group: "Swem".to_string(),
+                context: "mount:horse".to_string(),
+            },
+            // mount:horse vs custom mod classified as mount:mech in manifest `keybind_contexts`: NO collision!
+            RecommendedKeybind {
+                key: "key_key.swem.horse.decrement".to_string(),
+                value: "key.keyboard.g".to_string(),
+                label: "Bajar velocidad".to_string(),
+                group: "SWEM".to_string(),
+                context: "mount:horse".to_string(),
+            },
+            // mount:horse reusing vanilla Space: NO collision!
+            RecommendedKeybind {
+                key: "key_key.swem.horse.rise_flight".to_string(),
+                value: "key.keyboard.space".to_string(),
+                label: "Subir vuelo".to_string(),
+                group: "SWEM".to_string(),
+                context: "mount:horse".to_string(),
+            },
+            // Universal (`F2` screenshot) vs GUI: REAL conflict -> MUST flag!
+            RecommendedKeybind {
+                key: "key_key.jei.extra".to_string(),
+                value: "key.keyboard.f2".to_string(),
+                label: "JEI Extra".to_string(),
+                group: "JEI".to_string(),
+                context: "gui".to_string(),
+            },
+        ];
+
+        let mut known_contexts = BTreeMap::new();
+        known_contexts.insert(
+            "key_key.sophisticatedcore.transfer_to_storage".to_string(),
+            "gui".to_string(),
+        );
+        known_contexts.insert(
+            "key_key.dragon_change_view".to_string(),
+            "mount:dragon".to_string(),
+        );
+        known_contexts.insert(
+            "key_key.custom.mech_boost".to_string(),
+            "mount:mech".to_string(),
+        );
+
+        let conflicts =
+            preview_keybind_conflicts_with_contexts(dir.path(), &recommended, &known_contexts);
+
+        // Only 2 entries should appear:
+        // 1. `toggle_flight` (only because `current_key = Some("J")`, with EMPTY `colliding_actions`!)
+        // 2. `jei.extra` (real collision with Universal `F2` screenshot)
+        assert_eq!(conflicts.len(), 2);
+
+        let flight = conflicts
+            .iter()
+            .find(|c| c.key == "key_key.swem.horse.toggle_flight")
+            .expect("flight change reported");
+        assert_eq!(flight.current_key.as_deref(), Some("J"));
+        assert_eq!(flight.new_key, "F7");
+        assert!(flight.colliding_actions.is_empty());
+
+        let jei = conflicts
+            .iter()
+            .find(|c| c.key == "key_key.jei.extra")
+            .expect("universal screenshot collision reported");
+        assert_eq!(jei.colliding_actions, vec!["Captura de pantalla".to_string()]);
+
+        // `team_screen_key`, `swem.horse.decrement`, and `swem.horse.rise_flight` produced ZERO conflicts!
+        assert!(!conflicts.iter().any(|c| c.key == "key_key.recruits.team_screen_key"));
+        assert!(!conflicts.iter().any(|c| c.key == "key_key.swem.horse.decrement"));
+        assert!(!conflicts.iter().any(|c| c.key == "key_key.swem.horse.rise_flight"));
+
         Ok(())
     }
 }

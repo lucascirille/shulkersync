@@ -4,7 +4,7 @@
 //! relativas anti-traversal; descarta entradas `side == "server"` y encapsula [`OptionalSelection`]
 //! (GRASP: Information Expert) para categorías e ítems opcionales.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -1146,6 +1146,8 @@ pub struct Manifest {
     pub optional_groups: Vec<OptionalGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended_keybinds: Vec<RecommendedKeybind>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybind_contexts: BTreeMap<String, String>,
     pub files: Vec<ManifestFile>,
 }
 
@@ -1198,6 +1200,8 @@ struct RawManifest {
     optional_groups: Vec<OptionalGroup>,
     #[serde(default)]
     recommended_keybinds: Vec<RecommendedKeybind>,
+    #[serde(default)]
+    keybind_contexts: BTreeMap<String, String>,
     files: Vec<ManifestFile>,
 }
 
@@ -1383,6 +1387,22 @@ pub fn parse_and_validate_manifest(raw_json: &str) -> Result<Manifest, ManifestE
         recommended_keybinds.push(kb);
     }
 
+    let mut keybind_contexts = BTreeMap::new();
+    for (raw_key, raw_ctx) in raw.keybind_contexts {
+        let key = raw_key.trim().to_string();
+        let ctx = raw_ctx.trim().to_ascii_lowercase();
+        if key.starts_with("key_") && key.len() > "key_".len() && !ctx.is_empty() {
+            keybind_contexts.insert(key, ctx);
+        }
+    }
+    for kb in &recommended_keybinds {
+        if !kb.context.is_empty() {
+            keybind_contexts
+                .entry(kb.key.clone())
+                .or_insert_with(|| kb.context.clone());
+        }
+    }
+
     let mut files = Vec::with_capacity(raw.files.len());
     let mut seen_paths = HashSet::with_capacity(raw.files.len());
 
@@ -1445,6 +1465,7 @@ pub fn parse_and_validate_manifest(raw_json: &str) -> Result<Manifest, ManifestE
         preserve_files,
         optional_groups,
         recommended_keybinds,
+        keybind_contexts,
         files,
     })
 }

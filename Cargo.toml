@@ -1,6 +1,6 @@
 [package]
 name = "shulkersync"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 description = "Universal Minecraft modpack installer and synchronizer"
 
@@ -45,5 +45,5 @@ opt-level = "s"
 strip = true
 
 [package.metadata.shulkersync]
-min_required_version = "0.2.5"
-release_notes = "Actualización obligatoria: GC inteligente según CPU y Distant Horizons (G1GC liviano para PCs de 2 núcleos / Más FPS y Generational ZGC para Ultra), desactivación automática de nubes dobles en DH con shaders, y catálogo actualizado para el Plan v2.0."
+min_required_version = "0.2.6"
+release_notes = "Actualización obligatoria: detección de conflictos de teclas sensible al contexto (elimina avisos falsos entre menú/inventario y monturas distintas)."

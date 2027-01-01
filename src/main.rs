@@ -44,7 +44,7 @@ use shulkersync::modloader::{
 };
 use shulkersync::options_txt::{
     KeybindsSyncOutcome, OptionsTxtOutcome, apply_keybinds_in_options_txt,
-    preview_keybind_conflicts, sync_resource_packs_in_options_txt,
+    preview_keybind_conflicts_with_contexts, sync_resource_packs_in_options_txt,
 };
 use shulkersync::ping::{DEFAULT_PING_TIMEOUT, check_server_status};
 use shulkersync::servers_dat::{ServersDatOutcome, ensure_server_in_servers_dat};
@@ -256,15 +256,20 @@ impl WorkerState {
                     let has_install = prev_lock.is_some();
                     let pending_kb = compute_pending_keybinds(manifest, prev_lock.as_ref());
                     let pending_conflicts = if has_install && !pending_kb.is_empty() {
-                        preview_keybind_conflicts(&resolved.game_dir, &pending_kb)
+                        preview_keybind_conflicts_with_contexts(
+                            &resolved.game_dir,
+                            &pending_kb,
+                            &manifest.keybind_contexts,
+                        )
                     } else {
                         Vec::new()
                     };
                     let recommended_conflicts =
                         if has_install && !manifest.recommended_keybinds.is_empty() {
-                            preview_keybind_conflicts(
+                            preview_keybind_conflicts_with_contexts(
                                 &resolved.game_dir,
                                 &manifest.recommended_keybinds,
+                                &manifest.keybind_contexts,
                             )
                         } else {
                             Vec::new()
@@ -1167,7 +1172,11 @@ impl WorkerState {
             .cloned()
             .collect();
         let resolved = resolve_launcher_target(&path, Some(mode), &manifest);
-        let conflicts = preview_keybind_conflicts(&resolved.game_dir, &selected);
+        let conflicts = preview_keybind_conflicts_with_contexts(
+            &resolved.game_dir,
+            &selected,
+            &manifest.keybind_contexts,
+        );
         self.emit(WorkerEvent::KeybindConflictsPreview(conflicts));
     }
 

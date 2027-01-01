@@ -1483,6 +1483,7 @@ mod tests {
             preserve_files: vec![],
             optional_groups: vec![],
             recommended_keybinds: vec![],
+            keybind_contexts: std::collections::BTreeMap::new(),
             files: vec![],
         }
     }

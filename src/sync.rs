@@ -975,6 +975,7 @@ mod tests {
             preserve_files,
             optional_groups: vec![],
             recommended_keybinds: vec![],
+            keybind_contexts: std::collections::BTreeMap::new(),
             files,
         }
     }
