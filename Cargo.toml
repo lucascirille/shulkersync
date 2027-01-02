@@ -1,6 +1,6 @@
 [package]
 name = "shulkersync"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 description = "Universal Minecraft modpack installer and synchronizer"
 
@@ -45,5 +45,5 @@ opt-level = "s"
 strip = true
 
 [package.metadata.shulkersync]
-min_required_version = "0.2.8"
-release_notes = "Actualización obligatoria: corrige el parseo de comillas de Qt/Prism en instance.cfg (evita flags duplicados/pegados al sincronizar y auto-repara perfiles afectados)."
+min_required_version = "0.2.9"
+release_notes = "Actualización obligatoria: el cartel verde de finalización ahora acompaña la barra inferior fija para verlo sin scrollear."

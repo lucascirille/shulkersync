@@ -1024,7 +1024,7 @@ impl ShulkerSyncApp {
                     // 2. Header: Shulker emblem + server identity + version pill + microcopy
                     self.render_header(ui);
 
-                    // 2b. Inline status/feedback notices, warnings & errors (siempre visibles arriba)
+                    // 2b. Inline warnings & errors
                     self.render_alerts(ui);
 
                     // 3. Target directory & launcher mode card
@@ -2749,31 +2749,7 @@ impl ShulkerSyncApp {
         }
     }
 
-    fn render_alerts(&mut self, ui: &mut Ui) {
-        if let Some((title, subtitle)) = self.sync_completed_notice.clone() {
-            let mut dismiss = false;
-            show_banner(ui, ENDER_EMERALD, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(title).strong().color(ENDER_EMERALD));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(subtitle).small().color(END_PEARL));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
-                            .clicked()
-                        {
-                            dismiss = true;
-                        }
-                    });
-                });
-            });
-            if dismiss {
-                self.sync_completed_notice = None;
-            }
-        }
-
+    fn render_alerts(&self, ui: &mut Ui) {
         for warning in &self.warnings {
             show_banner(ui, CHORUS_AMBER, |ui| {
                 ui.label(
@@ -2850,6 +2826,30 @@ impl ShulkerSyncApp {
 
             ui.add_space(8.0);
             shulker_progress_bar(ui, self.progress, self.is_busy);
+
+            if let Some((title, subtitle)) = self.sync_completed_notice.clone() {
+                ui.add_space(8.0);
+                let mut dismiss = false;
+                show_banner(ui, ENDER_EMERALD, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui
+                            .small_button(RichText::new("Cerrar").color(PURPUR_MIST))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(title).strong().color(ENDER_EMERALD));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(subtitle).small().color(END_PEARL));
+                        });
+                    });
+                });
+                if dismiss {
+                    self.sync_completed_notice = None;
+                }
+            }
 
             if let Some(diag) = self.diagnostic_result.clone() {
                 ui.add_space(8.0);
@@ -3864,6 +3864,86 @@ mod tests {
         app.drain_events();
         assert!(app.keybinds_notice.is_some());
         assert!(app.sync_completed_notice.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn sync_completed_notice_renders_in_sticky_footer_not_top_alerts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = test_runtime()?;
+        let dir = tempdir()?;
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let prefs = UserPreferences {
+            manifest_url_override: Some("https://example.com/manifest.json".to_string()),
+            last_target_dir: Some(dir.path().to_path_buf()),
+            ..UserPreferences::default()
+        };
+
+        let mut app = ShulkerSyncApp::new_with_detected_launchers(
+            cmd_tx,
+            event_rx,
+            rt.handle().clone(),
+            None,
+            prefs,
+            Vec::new(),
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(640.0, 680.0),
+            )),
+            ..Default::default()
+        };
+
+        let measure = |app: &mut ShulkerSyncApp, id_suffix: &str| -> (f32, f32) {
+            let mut footer_h = 0.0;
+            let mut alerts_h = 0.0;
+            let mut output = ctx.run_ui(raw_input.clone(), |ui| {
+                let footer_resp = Panel::bottom(format!("test_footer_{id_suffix}"))
+                    .frame(sticky_footer_frame())
+                    .show(ui, |ui| {
+                        app.render_footer_panel(ui);
+                    });
+                footer_h = footer_resp.response.rect.height();
+
+                CentralPanel::default().show(ui, |ui| {
+                    let alerts_resp = ui.vertical(|ui| {
+                        app.render_alerts(ui);
+                    });
+                    alerts_h = alerts_resp.response.rect.height();
+                });
+            });
+            output.textures_delta.clear();
+            (footer_h, alerts_h)
+        };
+
+        let (footer_before, alerts_before) = measure(&mut app, "before");
+
+        event_tx.send(WorkerEvent::Done {
+            downloaded: 3,
+            deleted: 0,
+            preserved: 1,
+            unchanged: 10,
+        })?;
+        app.drain_events();
+        assert!(app.sync_completed_notice.is_some());
+
+        let (footer_after, alerts_after) = measure(&mut app, "after");
+
+        assert!(
+            footer_after > footer_before + 20.0,
+            "expected green completion banner inside sticky footer (before={footer_before}, after={footer_after})"
+        );
+        assert!(
+            (alerts_after - alerts_before).abs() < 1.0,
+            "expected top alerts area unchanged by sync_completed_notice (before={alerts_before}, after={alerts_after})"
+        );
 
         Ok(())
     }
