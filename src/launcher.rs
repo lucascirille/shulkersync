@@ -1205,13 +1205,22 @@ fn ensure_prism_instance_cfg_inner(
 }
 
 /// Lee el valor de `key=` dentro de la sección `[General]` de un INI de Prism/MultiMC.
+fn unquote_ini_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn read_ini_general_key(lines: &[String], key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     let (section_start, section_end) = ini_general_section_bounds(lines);
     lines[section_start..section_end].iter().find_map(|line| {
         line.trim_start()
             .strip_prefix(&prefix)
-            .map(|val| val.trim().to_string())
+            .map(unquote_ini_value)
     })
 }
 
@@ -2091,6 +2100,41 @@ mod tests {
         assert!(g1_updated.contains("-XX:+UseG1GC"));
         assert!(g1_updated.contains("-XX:InitiatingHeapOccupancyPercent=15"));
         assert!(!g1_updated.contains("Shenandoah"));
+
+        // Regression test: Qt/Prism double-quoted JvmArgs AND corrupted glued -XX: flags self-heal cleanly
+        let qt_quoted_corrupted = "[General]\nConfigVersion=1.3\nname=MyPack\nOverrideJavaArgs=true\nJvmArgs=\"-Duser.language=es -XX:+UseG1GC -XX:+UseStringDeduplication-XX:+UseG1GC -XX:+UseStringDeduplication-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:+UseStringDeduplication\"\n";
+        fs::write(&cfg_path, qt_quoted_corrupted)?;
+        ensure_prism_instance_cfg_with_jvm_args(
+            dir.path(),
+            "MyPack",
+            Some(RamAllocation::new(4096, 6144)),
+            Some(&g1_resolved),
+        )?;
+        let healed = fs::read_to_string(&cfg_path)?;
+        assert!(healed.contains(&format!(
+            "JvmArgs=-Duser.language=es {}\n",
+            g1_resolved.tail_args
+        )));
+        assert!(!healed.contains("UseStringDeduplication-XX:"));
+        assert_eq!(healed.matches("-XX:+UseG1GC").count(), 1);
+        assert_eq!(healed.matches("-XX:+UseStringDeduplication").count(), 1);
+
+        // Re-running after Prism re-quotes JvmArgs must remain idempotent without duplicating flags
+        let re_quoted = healed.replace(
+            &format!("JvmArgs=-Duser.language=es {}", g1_resolved.tail_args),
+            &format!("JvmArgs=\"-Duser.language=es {}\"", g1_resolved.tail_args),
+        );
+        fs::write(&cfg_path, re_quoted)?;
+        ensure_prism_instance_cfg_with_jvm_args(
+            dir.path(),
+            "MyPack",
+            Some(RamAllocation::new(4096, 6144)),
+            Some(&g1_resolved),
+        )?;
+        let second_pass = fs::read_to_string(&cfg_path)?;
+        assert_eq!(second_pass.matches("-XX:+UseG1GC").count(), 1);
+        assert_eq!(second_pass.matches("-XX:+UseStringDeduplication").count(), 1);
+        assert!(!second_pass.contains('"'));
 
         Ok(())
     }

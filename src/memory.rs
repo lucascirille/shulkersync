@@ -450,6 +450,45 @@ fn is_zgc_flag(token: &str) -> bool {
     ) || token.starts_with("-XX:ZUncommitDelay=")
 }
 
+/// Tokeniza una cadena de argumentos JVM existente limpiando comillas envolventes de INI/Qt
+/// y separando flags `-XX:` concatenados por error (auto-reparación de perfiles Prism afectados por v0.2.7).
+#[must_use]
+fn tokenize_existing_jvm_args(raw: Option<&str>) -> Vec<String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+
+    let mut out = Vec::new();
+    for raw_tok in unquoted.split_whitespace() {
+        let tok = raw_tok.trim_matches('"');
+        if tok.is_empty() {
+            continue;
+        }
+        // Auto-reparación: si dos flags `-XX:` quedaron pegados (ej. `-XX:+UseStringDeduplication-XX:+UseG1GC`),
+        // separarlos para que el filtro de GC conflictivos los limpie por completo.
+        if tok.starts_with("-XX:") && tok[4..].contains("-XX:") {
+            let mut rest = tok;
+            while let Some(next_pos) = rest[4..].find("-XX:").map(|i| i + 4) {
+                let piece = &rest[..next_pos];
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
+                rest = &rest[next_pos..];
+            }
+            if !rest.is_empty() {
+                out.push(rest.to_string());
+            }
+        } else {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
 /// Construye `javaArgs` para el Launcher Oficial con control independiente de RAM y argumentos JVM:
 /// - `jvm_args = None`: no modifica los flags de GC/JVM del usuario (solo actualiza `-Xms`/`-Xmx` si `ram` es `Some`).
 /// - `jvm_args = Some((tail, false))` (preset `Auto` / `G1Gc` / `GenerationalZgc`): preserva flags personalizados
@@ -466,11 +505,7 @@ pub fn apply_java_args_with_tail(
         return ram.map(|r| apply_ram_to_java_args(existing, r));
     };
 
-    let existing_tokens: Vec<&str> = existing
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.split_whitespace().collect())
-        .unwrap_or_default();
+    let existing_tokens = tokenize_existing_jvm_args(existing);
     let tail_tokens: Vec<&str> = tail_raw.split_whitespace().collect();
 
     let mut result: Vec<String> = Vec::new();
@@ -486,12 +521,12 @@ pub fn apply_java_args_with_tail(
                     .any(|tok| tok.starts_with("-Xms") || tok.starts_with("-Xmx"));
             if !tail_has_heap {
                 let mut has_xmx = false;
-                for &tok in &existing_tokens {
+                for tok in &existing_tokens {
                     if tok.starts_with("-Xms") || tok.starts_with("-Xmx") {
                         if tok.starts_with("-Xmx") {
                             has_xmx = true;
                         }
-                        result.push(tok.to_string());
+                        result.push(tok.clone());
                     }
                 }
                 if !has_xmx {
@@ -509,11 +544,11 @@ pub fn apply_java_args_with_tail(
             result.push(tok.to_string());
         }
     } else {
-        for &tok in &existing_tokens {
+        for tok in &existing_tokens {
             if tok.starts_with("-Xms") || tok.starts_with("-Xmx") || is_conflicting_gc_flag(tok) {
                 continue;
             }
-            result.push(tok.to_string());
+            result.push(tok.clone());
         }
         for &tok in &tail_tokens {
             if tok.starts_with("-Xms") || tok.starts_with("-Xmx") {
@@ -547,16 +582,11 @@ pub fn apply_prism_jvm_args_with_tail(
         return Some(tail_tokens.join(" "));
     }
 
-    let existing_tokens: Vec<&str> = existing
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.split_whitespace().collect())
-        .unwrap_or_default();
+    let existing_tokens = tokenize_existing_jvm_args(existing);
 
     let mut result: Vec<String> = existing_tokens
         .into_iter()
         .filter(|tok| !is_conflicting_gc_flag(tok))
-        .map(str::to_string)
         .collect();
     result.extend(tail_tokens.into_iter().map(str::to_string));
     Some(result.join(" "))
