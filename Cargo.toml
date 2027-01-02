@@ -1,6 +1,6 @@
 [package]
 name = "shulkersync"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "Universal Minecraft modpack installer and synchronizer"
 
@@ -45,5 +45,5 @@ opt-level = "s"
 strip = true
 
 [package.metadata.shulkersync]
-min_required_version = "0.2.6"
-release_notes = "Actualización obligatoria: detección de conflictos de teclas sensible al contexto (elimina avisos falsos entre menú/inventario y monturas distintas)."
+min_required_version = "0.2.7"
+release_notes = "Actualización obligatoria: nueva configuración de argumentos del motor Java adaptada al hardware (Auto, G1GC optimizado con liberación progresiva, Generational ZGC con ZUncommit y modo Personalizado editable)."

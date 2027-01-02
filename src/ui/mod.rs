@@ -15,6 +15,7 @@ use egui::{
 use tokio::sync::mpsc;
 
 use crate::config::{APP_NAME, AppPaths, UserPreferences, save_preferences};
+use crate::distant_horizons::has_distant_horizons_mod;
 use crate::diagnostics::UploadedDiagnostic;
 use crate::iris_properties::shader_pack_filename_from_path;
 use crate::launcher::{
@@ -25,8 +26,9 @@ use crate::manifest::{
     FileCategory, ModloaderSpec, OptionalGroup, OptionalSelection, RecommendedKeybind,
 };
 use crate::memory::{
-    MIN_MAX_RAM_MB, MIN_SELECTABLE_RAM_MB, RAM_STEP_MB, RamAllocation, SystemMemoryInfo,
-    format_gb_label,
+    GENERATIONAL_ZGC_MIN_JAVA, JvmArgsConfig, JvmArgsPreset, MIN_MAX_RAM_MB, MIN_SELECTABLE_RAM_MB,
+    RAM_STEP_MB, RamAllocation, ResolvedJvmArgs, SystemMemoryInfo, detect_cpu_threads,
+    format_gb_label, normalize_jvm_args_line, recommended_jvm_args, resolve_jvm_args,
 };
 use crate::options_txt::KeybindConflict;
 use crate::ping::ServerStatus;
@@ -109,6 +111,7 @@ pub enum UiCommand {
         mode: LauncherMode,
         selection: OptionalSelection,
         ram_allocation: Option<RamAllocation>,
+        jvm_args_config: Option<JvmArgsConfig>,
         keybinds_action: KeybindsAction,
         active_shader: Option<Option<String>>,
         repair: bool,
@@ -192,8 +195,12 @@ pub struct ShulkerSyncApp {
     keybinds_notice: Option<(String, String)>,
     keybinds_error: Option<String>,
     system_memory: SystemMemoryInfo,
+    cpu_threads: usize,
     manage_launcher_ram: bool,
     selected_ram: RamAllocation,
+    manage_launcher_jvm_args: bool,
+    jvm_args_preset: JvmArgsPreset,
+    custom_jvm_args: String,
 
     pack_summary: Option<PackSummary>,
     server_status: Option<ServerStatus>,
@@ -256,12 +263,16 @@ impl ShulkerSyncApp {
         let has_manifest_url = !effective_url.trim().is_empty();
         let optional_selection = prefs.optional_selection();
         let system_memory = SystemMemoryInfo::detect();
+        let cpu_threads = detect_cpu_threads();
         let manage_launcher_ram = prefs.manage_launcher_ram;
         let selected_ram = prefs
             .custom_ram_mb
             .map_or(system_memory.recommended, |custom| {
                 custom.normalized(system_memory.max_safe_mb)
             });
+        let manage_launcher_jvm_args = prefs.manage_launcher_jvm_args;
+        let jvm_args_preset = prefs.jvm_args_preset;
+        let custom_jvm_args = prefs.custom_jvm_args.unwrap_or_default();
 
         // Use saved target_dir only if it still exists on disk; otherwise auto-pick the top-ranked
         // discovered launcher (ignoring deleted/stale directories).
@@ -326,8 +337,12 @@ impl ShulkerSyncApp {
             keybinds_notice: None,
             keybinds_error: None,
             system_memory,
+            cpu_threads,
             manage_launcher_ram,
             selected_ram,
+            manage_launcher_jvm_args,
+            jvm_args_preset,
+            custom_jvm_args,
             pack_summary: None,
             server_status: None,
             update_available: None,
@@ -370,6 +385,70 @@ impl ShulkerSyncApp {
         } else {
             None
         }
+    }
+
+    #[must_use]
+    pub fn effective_jvm_args_config(&self) -> Option<JvmArgsConfig> {
+        if self.manage_launcher_jvm_args
+            && matches!(
+                self.effective_mode(),
+                LauncherMode::Standard | LauncherMode::PrismInstance
+            )
+        {
+            let trimmed = normalize_jvm_args_line(&self.custom_jvm_args);
+            Some(JvmArgsConfig {
+                preset: self.jvm_args_preset,
+                custom_args: (!trimmed.is_empty()).then_some(trimmed),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn selected_has_distant_horizons(&self) -> bool {
+        let Some(summary) = &self.pack_summary else {
+            return false;
+        };
+        has_distant_horizons_mod(
+            summary
+                .optional_files
+                .iter()
+                .filter(|item| {
+                    self.optional_selection
+                        .is_file_enabled(&item.path, item.category)
+                })
+                .map(|item| item.path.as_str()),
+        )
+    }
+
+    fn preview_required_java(&self) -> u32 {
+        self.pack_summary
+            .as_ref()
+            .map_or(GENERATIONAL_ZGC_MIN_JAVA, |s| s.required_java)
+    }
+
+    fn preview_recommended_jvm_args(&self) -> ResolvedJvmArgs {
+        recommended_jvm_args(
+            self.preview_required_java(),
+            self.cpu_threads,
+            self.selected_ram.max_mb,
+            self.selected_has_distant_horizons(),
+        )
+    }
+
+    fn preview_resolved_jvm_args(&self) -> ResolvedJvmArgs {
+        let trimmed = normalize_jvm_args_line(&self.custom_jvm_args);
+        let cfg = JvmArgsConfig {
+            preset: self.jvm_args_preset,
+            custom_args: (!trimmed.is_empty()).then_some(trimmed),
+        };
+        resolve_jvm_args(
+            &cfg,
+            self.preview_required_java(),
+            self.cpu_threads,
+            self.selected_ram.max_mb,
+            self.selected_has_distant_horizons(),
+        )
     }
 
     #[must_use]
@@ -596,6 +675,8 @@ impl ShulkerSyncApp {
         };
         let custom_ram_mb = (self.selected_ram != self.system_memory.recommended)
             .then_some(self.selected_ram);
+        let normalized_custom_jvm = normalize_jvm_args_line(&self.custom_jvm_args);
+        let custom_jvm_args = (!normalized_custom_jvm.is_empty()).then_some(normalized_custom_jvm);
         let prefs = UserPreferences {
             manifest_url_override: self.manifest_url_override.clone(),
             last_target_dir: self.target_dir.clone(),
@@ -605,6 +686,9 @@ impl ShulkerSyncApp {
             enabled_optional_files: self.optional_selection.enabled_files.clone(),
             manage_launcher_ram: self.manage_launcher_ram,
             custom_ram_mb,
+            manage_launcher_jvm_args: self.manage_launcher_jvm_args,
+            jvm_args_preset: self.jvm_args_preset,
+            custom_jvm_args,
             active_shader_pack: self.active_shader_pack.clone(),
         };
         if let Err(err) = save_preferences(&paths.preferences_path(), &prefs) {
@@ -723,6 +807,7 @@ impl ShulkerSyncApp {
             mode: self.effective_mode(),
             selection: self.optional_selection.clone(),
             ram_allocation: self.effective_ram_allocation(),
+            jvm_args_config: self.effective_jvm_args_config(),
             keybinds_action,
             active_shader,
             repair,
@@ -947,6 +1032,9 @@ impl ShulkerSyncApp {
 
                     // 3b. Optional launcher RAM allocation card (auto-detected via sysinfo + user sliders)
                     self.render_ram_card(ui);
+
+                    // 3c. Optional launcher Java engine arguments card (hardware-recommended + presets/custom)
+                    self.render_jvm_args_card(ui);
 
                     // 4. Optional recommended client categories card (conditional on manifest)
                     self.render_recommended_card(ui);
@@ -1451,6 +1539,247 @@ impl ShulkerSyncApp {
 
         if persist_needed {
             self.selected_ram = self.selected_ram.normalized(self.system_memory.max_safe_mb);
+            self.persist_preferences();
+        }
+    }
+
+    fn render_jvm_args_card(&mut self, ui: &mut Ui) {
+        let mode = self.effective_mode();
+        if !matches!(mode, LauncherMode::Standard | LauncherMode::PrismInstance) {
+            return;
+        }
+
+        let required_java = self.preview_required_java();
+        let zgc_supported = required_java >= GENERATIONAL_ZGC_MIN_JAVA;
+        let recommended = self.preview_recommended_jvm_args();
+        let resolved = self.preview_resolved_jvm_args();
+        let mut persist_needed = false;
+
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let cb = ui.add_enabled(
+                    !self.is_busy,
+                    egui::Checkbox::new(
+                        &mut self.manage_launcher_jvm_args,
+                        RichText::new("Ajustar argumentos del motor Java en el launcher")
+                            .strong()
+                            .color(END_PEARL),
+                    ),
+                );
+                if cb.changed() {
+                    persist_needed = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.manage_launcher_jvm_args {
+                        let badge = match self.jvm_args_preset {
+                            JvmArgsPreset::Auto => format!(
+                                "Auto · {}",
+                                resolved.effective_preset.short_badge()
+                            ),
+                            other => other.short_badge().to_string(),
+                        };
+                        pill_badge(ui, &badge, SHULKER_VIOLET);
+                    } else {
+                        pill_badge(ui, "Manual (tu launcher)", PURPUR_MIST);
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+
+            if self.manage_launcher_jvm_args {
+                ui.label(
+                    RichText::new(format!(
+                        "Hardware: {} hilos · {} máx. · Activo: {}.",
+                        self.cpu_threads,
+                        format_gb_label(self.selected_ram.max_mb),
+                        resolved.summary,
+                    ))
+                    .small()
+                    .color(PURPUR_MIST),
+                );
+
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for preset in JvmArgsPreset::ALL {
+                        let selected = self.jvm_args_preset == preset;
+                        let enabled = !self.is_busy
+                            && (preset != JvmArgsPreset::GenerationalZgc || zgc_supported);
+                        let fill = if selected {
+                            SHULKER_VIOLET
+                        } else {
+                            PURPUR_ELEVATED
+                        };
+                        let text_color = if selected { END_PEARL } else { PURPUR_MIST };
+                        let btn = Button::new(RichText::new(preset.label()).small().color(text_color))
+                            .fill(fill)
+                            .stroke(Stroke::new(
+                                1.0,
+                                if selected {
+                                    SHULKER_VIOLET_HOVER
+                                } else {
+                                    SHULKER_SHELL
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(CONTROL_RADIUS));
+                        let resp = ui.add_enabled(enabled, btn);
+                        if resp.clicked() && !selected {
+                            if preset == JvmArgsPreset::Custom
+                                && self.custom_jvm_args.trim().is_empty()
+                            {
+                                self.custom_jvm_args = recommended.tail_args.clone();
+                            }
+                            self.jvm_args_preset = preset;
+                            persist_needed = true;
+                        }
+                        if !zgc_supported && preset == JvmArgsPreset::GenerationalZgc {
+                            resp.on_disabled_hover_text(format!(
+                                "Requiere Java {GENERATIONAL_ZGC_MIN_JAVA}+ (este servidor usa Java {required_java})."
+                            ));
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(self.jvm_args_preset.description())
+                        .small()
+                        .color(PURPUR_MIST),
+                );
+
+                ui.add_space(6.0);
+
+                if self.jvm_args_preset == JvmArgsPreset::Custom {
+                    let edit = TextEdit::multiline(&mut self.custom_jvm_args)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:InitiatingHeapOccupancyPercent=15 ...");
+                    let resp = ui.add_enabled(!self.is_busy, edit);
+                    if resp.lost_focus() {
+                        self.custom_jvm_args = normalize_jvm_args_line(&self.custom_jvm_args);
+                        persist_needed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    let ram_hint = if self.manage_launcher_ram {
+                        "No hace falta escribir -Xms ni -Xmx aquí: se aplican automáticamente desde la tarjeta de RAM."
+                    } else {
+                        "Se guardarán exactamente estos argumentos al presionar Actualizar."
+                    };
+                    ui.label(RichText::new(ram_hint).small().color(PURPUR_MIST));
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.is_busy,
+                                Button::new(
+                                    RichText::new("Cargar recomendados")
+                                        .small()
+                                        .color(PURPUR_MIST),
+                                )
+                                .fill(PURPUR_ELEVATED)
+                                .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            self.custom_jvm_args = recommended.tail_args.clone();
+                            persist_needed = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.is_busy,
+                                Button::new(
+                                    RichText::new("Volver a Automático")
+                                        .small()
+                                        .color(PURPUR_MIST),
+                                )
+                                .fill(PURPUR_ELEVATED)
+                                .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            self.jvm_args_preset = JvmArgsPreset::Auto;
+                            persist_needed = true;
+                        }
+                    });
+                } else {
+                    Frame::new()
+                        .fill(END_VOID)
+                        .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(&resolved.tail_args)
+                                    .monospace()
+                                    .small()
+                                    .color(END_PEARL),
+                            );
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.is_busy,
+                                Button::new(
+                                    RichText::new("Editar como personalizado")
+                                        .small()
+                                        .color(PURPUR_MIST),
+                                )
+                                .fill(PURPUR_ELEVATED)
+                                .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            self.custom_jvm_args = resolved.tail_args.clone();
+                            self.jvm_args_preset = JvmArgsPreset::Custom;
+                            persist_needed = true;
+                        }
+                        if self.jvm_args_preset != JvmArgsPreset::Auto
+                            && ui
+                                .add_enabled(
+                                    !self.is_busy,
+                                    Button::new(
+                                        RichText::new(format!(
+                                            "Usar recomendados ({})",
+                                            recommended.effective_preset.short_badge()
+                                        ))
+                                        .small()
+                                        .color(PURPUR_MIST),
+                                    )
+                                    .fill(PURPUR_ELEVATED)
+                                    .stroke(Stroke::new(1.0, SHULKER_SHELL))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                        {
+                            self.jvm_args_preset = JvmArgsPreset::Auto;
+                            persist_needed = true;
+                        }
+                    });
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "ShulkerSync no modificará los argumentos de Java de tu launcher; podés ajustarlos a tu gusto directamente ahí.",
+                    )
+                    .small()
+                    .color(PURPUR_MIST),
+                );
+            }
+        });
+
+        if persist_needed {
             self.persist_preferences();
         }
     }
@@ -3197,6 +3526,26 @@ mod tests {
         assert!(app.effective_ram_allocation().is_some());
         app.manage_launcher_ram = false;
         assert!(app.effective_ram_allocation().is_none());
+
+        // JVM args opt-in sends Some(Auto) for Standard/Prism, respects preset/custom, and None when disabled
+        assert_eq!(
+            app.effective_jvm_args_config(),
+            Some(JvmArgsConfig {
+                preset: JvmArgsPreset::Auto,
+                custom_args: None,
+            })
+        );
+        app.jvm_args_preset = JvmArgsPreset::Custom;
+        app.custom_jvm_args = "  -XX:+UseG1GC\n-Dfoo=bar ".to_string();
+        assert_eq!(
+            app.effective_jvm_args_config(),
+            Some(JvmArgsConfig {
+                preset: JvmArgsPreset::Custom,
+                custom_args: Some("-XX:+UseG1GC -Dfoo=bar".to_string()),
+            })
+        );
+        app.manage_launcher_jvm_args = false;
+        assert!(app.effective_jvm_args_config().is_none());
 
         Ok(())
     }

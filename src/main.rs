@@ -28,15 +28,15 @@ use shulkersync::iris_properties::{IrisPropertiesOutcome, sync_shader_in_iris_pr
 use shulkersync::java::ensure_java;
 use shulkersync::launcher::{
     LauncherMode, ResolvedLauncherTarget, check_tlauncher_untracked_mods_warning,
-    is_minecraft_running, prepare_launcher_target_with_gc, resolve_launcher_target,
+    is_minecraft_running, prepare_launcher_target_with_jvm_args, resolve_launcher_target,
     resolve_prism_game_dir,
 };
 use shulkersync::manifest::{
     Manifest, OptionalSelection, build_http_client, fetch_manifest, validate_http_url,
 };
 use shulkersync::memory::{
-    JAVA21_ZGC_TAIL_ARGS, RamAllocation, detect_cpu_threads, format_gb_label,
-    should_use_generational_zgc,
+    JvmArgsConfig, RamAllocation, SystemMemoryInfo, detect_cpu_threads, format_gb_label,
+    resolve_jvm_args,
 };
 use shulkersync::modloader::{
     ModloaderInstallOutcome, ModloaderInstallRequest, ensure_modloader_installed,
@@ -552,12 +552,14 @@ impl WorkerState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_sync(
         &mut self,
         path: PathBuf,
         mode: LauncherMode,
         selection: OptionalSelection,
         ram_allocation: Option<RamAllocation>,
+        jvm_args_config: Option<JvmArgsConfig>,
         keybinds_action: KeybindsAction,
         active_shader: Option<Option<String>>,
         repair: bool,
@@ -635,14 +637,24 @@ impl WorkerState {
                 .map(|f| f.path.as_str()),
         );
         let cpu_threads = detect_cpu_threads();
-        let use_zgc = should_use_generational_zgc(
-            manifest.minecraft.required_java,
-            cpu_threads,
-            selected_has_dh,
-        );
-        if let Err(err) =
-            prepare_launcher_target_with_gc(&resolved, &manifest, ram_allocation, use_zgc)
-        {
+        let effective_max_ram_mb = ram_allocation
+            .map(|r| r.max_mb)
+            .unwrap_or_else(|| SystemMemoryInfo::detect().recommended.max_mb);
+        let resolved_jvm_args = jvm_args_config.as_ref().map(|cfg| {
+            resolve_jvm_args(
+                cfg,
+                manifest.minecraft.required_java,
+                cpu_threads,
+                effective_max_ram_mb,
+                selected_has_dh,
+            )
+        });
+        if let Err(err) = prepare_launcher_target_with_jvm_args(
+            &resolved,
+            &manifest,
+            ram_allocation,
+            resolved_jvm_args.as_ref(),
+        ) {
             self.emit(WorkerEvent::Error(format!(
                 "Error configurando el launcher: {err}"
             )));
@@ -678,22 +690,30 @@ impl WorkerState {
             resolved.mode,
             LauncherMode::Standard | LauncherMode::PrismInstance
         ) {
-            if use_zgc {
-                self.emit(WorkerEvent::Log(format!(
-                    "Motor Java {} optimizado en {} con Generational ZGC ({JAVA21_ZGC_TAIL_ARGS}) para Distant Horizons ({cpu_threads} hilos).",
-                    manifest.minecraft.required_java,
-                    resolved.mode.label()
-                )));
-            } else {
-                self.emit(WorkerEvent::Log(format!(
-                    "Motor Java configurado en {} con G1GC liviano ({cpu_threads} hilos{}).",
-                    resolved.mode.label(),
-                    if selected_has_dh {
-                        ", CPU <= 2 hilos"
+            match &resolved_jvm_args {
+                Some(jvm) => {
+                    if jvm.tail_args.is_empty() {
+                        self.emit(WorkerEvent::Log(format!(
+                            "Argumentos Java limpiados en {} ({}).",
+                            resolved.mode.label(),
+                            jvm.summary
+                        )));
                     } else {
-                        ", sin Distant Horizons"
+                        self.emit(WorkerEvent::Log(format!(
+                            "Motor Java {} configurado en {}: {} → {}",
+                            manifest.minecraft.required_java,
+                            resolved.mode.label(),
+                            jvm.summary,
+                            jvm.tail_args
+                        )));
                     }
-                )));
+                }
+                None => {
+                    self.emit(WorkerEvent::Log(format!(
+                        "Argumentos de Java preservados sin cambios en {} (gestión manual).",
+                        resolved.mode.label()
+                    )));
+                }
             }
         }
 
@@ -1387,6 +1407,7 @@ async fn run_worker(
                         mode,
                         selection,
                         ram_allocation,
+                        jvm_args_config,
                         keybinds_action,
                         active_shader,
                         repair,
@@ -1397,6 +1418,7 @@ async fn run_worker(
                                 mode,
                                 selection,
                                 ram_allocation,
+                                jvm_args_config,
                                 keybinds_action,
                                 active_shader,
                                 repair,

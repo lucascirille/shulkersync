@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::fs_util::write_atomic_sync;
 use crate::launcher::LauncherMode;
 use crate::manifest::{FileCategory, OptionalSelection};
-use crate::memory::RamAllocation;
+use crate::memory::{JvmArgsPreset, RamAllocation};
 
 pub const APP_NAME: &str = "ShulkerSync";
 pub const APP_ORGANIZATION: &str = "shulkersync";
@@ -131,6 +131,10 @@ const fn default_manage_launcher_ram() -> bool {
     true
 }
 
+const fn default_manage_launcher_jvm_args() -> bool {
+    true
+}
+
 /// Local user preferences persisted across ShulkerSync launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPreferences {
@@ -153,6 +157,16 @@ pub struct UserPreferences {
     /// Override manual del usuario sobre los sliders de RAM (`None` = seguir valor recomendado por `sysinfo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_ram_mb: Option<RamAllocation>,
+    /// Si es `true`, ShulkerSync gestiona los argumentos de Java (GC/flags) en el launcher.
+    /// Si es `false`, deja intactos los argumentos JVM que el usuario tenga configurados.
+    #[serde(default = "default_manage_launcher_jvm_args")]
+    pub manage_launcher_jvm_args: bool,
+    /// Preset elegido para argumentos de Java (`Auto` por defecto según hardware/mods).
+    #[serde(default)]
+    pub jvm_args_preset: JvmArgsPreset,
+    /// Argumentos personalizados de Java cuando `jvm_args_preset == Custom` (o borrador guardado).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_jvm_args: Option<String>,
     /// Shader elegido por el usuario en el desplegable de Iris (`None` = automático, `Some("")` = desactivado).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_shader_pack: Option<String>,
@@ -169,6 +183,9 @@ impl Default for UserPreferences {
             enabled_optional_files: Vec::new(),
             manage_launcher_ram: true,
             custom_ram_mb: None,
+            manage_launcher_jvm_args: true,
+            jvm_args_preset: JvmArgsPreset::Auto,
+            custom_jvm_args: None,
             active_shader_pack: None,
         }
     }
@@ -284,6 +301,9 @@ mod tests {
             enabled_optional_files: vec!["resourcepacks/FreshAnimations.zip".to_string()],
             manage_launcher_ram: false,
             custom_ram_mb: Some(RamAllocation::new(3072, 6144)),
+            manage_launcher_jvm_args: true,
+            jvm_args_preset: JvmArgsPreset::G1Gc,
+            custom_jvm_args: Some("-XX:+UseG1GC -XX:MaxGCPauseMillis=40".to_string()),
             active_shader_pack: Some("ComplementaryReimagined_r5.10.1.zip".to_string()),
         };
 
